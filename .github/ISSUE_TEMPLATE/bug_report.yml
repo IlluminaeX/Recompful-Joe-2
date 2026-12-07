@@ -1,0 +1,35 @@
+name: Bug report / crash
+description: The game crashed, froze, looks or sounds wrong, or the setup failed
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach the log. **No game files, disc images or saves**, please.
+        Logs are in the `data` folder next to `Recompful Joe 2.exe`: `run.log` (the game, newest run) and `setup.log` (the one-time compile).
+        If you use RecompLauncher, it offers to send the crash report with the log.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Where in the game, what you did, what you expected.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options: [Crash, Freeze, Graphics, Audio, Controls, Setup / compile failed, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: run.log or setup.log
+      description: Drag the file here, or paste the lines from "==== CRASH ====" to "==== END CRASH". The first two lines of run.log (version, Windows, settings) are needed.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      description: For example RTX 3060, driver 560.x. The log also shows it after "video:".

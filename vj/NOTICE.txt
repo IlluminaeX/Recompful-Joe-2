@@ -1,0 +1,24 @@
+Recompful Joe 2 - third-party components shipped in this folder
+
+wiikit (MIT, (c) 2026 Samuele Voltan) - PowerPC recompiler and GameCube hardware runtime. See wiikit/LICENSE.
+SDL3 (zlib license) - SDL3.dll.
+decomp-toolkit "dtk" (MIT OR Apache-2.0) - tools/dtk.exe, reads your disc image.
+Python (PSF license) - python/ (standard library only), see python/LICENSE.txt.
+LLVM / clang / lld (Apache-2.0 with LLVM exceptions) and llvm-mingw (mingw-w64, libc++, libunwind) - tools/llvm,
+  see tools/llvm/LICENSE-llvm-mingw.txt.
+Dolphin system fonts (tools/dolphin-sys) - used only for the GameCube BIOS font; Dolphin is GPL-2.0-or-later.
+
+This is an unofficial fan project and is not affiliated with Capcom, Clover Studio, or Nintendo.
+No game data is included. Viewtiful Joe 2 is a trademark of its owners.
+
+Controller button glyphs (buttons/): "Input Prompts" by Kenney (www.kenney.nl), CC0 1.0 (public domain),
+see buttons/License-Kenney-CC0.txt. Put your own PNGs in data/textures/buttons/<xbox|playstation|switch>/
+(a.png b.png l.png r.png z.png stick_l.png stick_r.png) to use different pictures on your own copy.
+
+Credits
+  Kenney (www.kenney.nl) - the controller button glyphs (Input Prompts, CC0): thank you.
+  Samuele Voltan - wiikit, the recompiler and runtime this port is built on.
+  decomp-toolkit authors (encounter and contributors) - dtk.
+  The SDL project - SDL3. The LLVM and mingw-w64 projects - the compiler that builds the game on your PC.
+  The Python Software Foundation - the bundled Python. The Dolphin team - the system font files.
+  Capcom / Clover Studio - Viewtiful Joe 2, which you must own (a GameCube disc image) to play this.

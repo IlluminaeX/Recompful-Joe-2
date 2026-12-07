@@ -1,0 +1,8 @@
+addr	name	evidence
+80003100	__start	the DOL entry point
+802602D8	PPCHalt	sync, then an endless nop / li r3,0 loop
+80262468	OSLoadContext	0x80 after OSSaveContext (signature); lmw from the context, then rfi
+80265004	RealMode	clrlwi; mtsrr0; mfmsr; rlwinm; mtsrr1; rfi
+80266DB4	OSCreateThread	writes the 0xDEADBABE stack magic (the other user is __OSThreadInit)
+802ACB38	vj_write_console	the console output, (buf, len) -> len: the only caller of both InitializeUART and WriteUARTN (signatures). GCC C library (SN ProDG), not MSL __write_console
+802ACB94	vj_write	write(fd, buf, len), 0x5C after the console function (same layout as game 1)

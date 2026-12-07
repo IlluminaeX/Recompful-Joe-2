@@ -1,0 +1,315 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Recompful Joe 2",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your Viewtiful Joe 2 (US) GameCube disc image: .iso, .rvz, .gcm, .wia, .ciso or .gcz",
+      "help": "Nothing from the game is shipped. Your disc is turned into the playable game on this PC, once.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "rvz",
+            "gcm",
+            "wia",
+            "ciso",
+            "gcz"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "G2VE08"
+        ]
+      }
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Recompful Joe 2.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--data",
+      "{data}",
+      "--game={input:game}"
+    ],
+    "label": "Extracting your disc and compiling the game for your PC (once, about a minute)",
+    "keeps_copy": true,
+    "done": [
+      "{data}/orig/sys/boot.bin",
+      "{data}/recompful.dll",
+      "{data}/recompful.stamp"
+    ]
+  },
+  "start": {
+    "program": [
+      "Recompful Joe 2.exe"
+    ],
+    "args": [
+      "--data",
+      "{data}"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/recompful.ini"
+        }
+      ],
+      "new": {
+        "scale": "auto",
+        "aspect": "16:9",
+        "fullscreen": "1",
+        "input": "auto",
+        "face": "label",
+        "button_icons": "auto"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/saves"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{data}/orig"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ],
+    "cache": [
+      {
+        "path": "{data}/cache"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Data Folder (logs)",
+      "open": "logs"
+    },
+    {
+      "id": "clear-cache",
+      "label": "Clear Shader Cache",
+      "help": "Rebuilt automatically the next time you play.",
+      "clear": "cache"
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Window mode",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "fullscreen": "0"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "fullscreen": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "fullscreen": "1"
+      }
+    },
+    {
+      "id": "scale",
+      "label": "Resolution",
+      "group": "Video",
+      "help": "Render scale over the GameCube's 640x480. Auto matches your window.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "scale": "auto"
+          }
+        },
+        {
+          "label": "1x (original)",
+          "set": {
+            "scale": "1"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "scale": "2"
+          }
+        },
+        {
+          "label": "3x",
+          "set": {
+            "scale": "3"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "scale": "4"
+          }
+        }
+      ],
+      "defaults": {
+        "scale": "auto"
+      }
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "group": "Video",
+      "choices": [
+        {
+          "label": "16:9 widescreen",
+          "set": {
+            "aspect": "16:9"
+          }
+        },
+        {
+          "label": "4:3 original",
+          "set": {
+            "aspect": "4:3"
+          }
+        }
+      ],
+      "defaults": {
+        "aspect": "16:9"
+      }
+    },
+    {
+      "id": "face",
+      "label": "Face buttons",
+      "group": "Controls",
+      "help": "Label: Cross / A is the game's A (jump). Position: the right button is A.",
+      "choices": [
+        {
+          "label": "By label (Cross = jump)",
+          "set": {
+            "face": "label"
+          }
+        },
+        {
+          "label": "By position",
+          "set": {
+            "face": "position"
+          }
+        }
+      ],
+      "defaults": {
+        "face": "label"
+      }
+    },
+    {
+      "id": "input",
+      "label": "Input",
+      "group": "Controls",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "input": "auto"
+          }
+        },
+        {
+          "label": "Gamepad only",
+          "set": {
+            "input": "pad"
+          }
+        },
+        {
+          "label": "Keyboard only",
+          "set": {
+            "input": "keyboard"
+          }
+        }
+      ],
+      "defaults": {
+        "input": "auto"
+      }
+    },
+    {
+      "id": "button_icons",
+      "label": "Button prompts",
+      "group": "Controls",
+      "help": "Which controller's buttons the game's on-screen prompts show. Auto follows the device you last used; the keyboard keeps the game's own pictures.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "button_icons": "auto"
+          }
+        },
+        {
+          "label": "Xbox",
+          "set": {
+            "button_icons": "xbox"
+          }
+        },
+        {
+          "label": "PlayStation",
+          "set": {
+            "button_icons": "playstation"
+          }
+        },
+        {
+          "label": "Switch",
+          "set": {
+            "button_icons": "switch"
+          }
+        },
+        {
+          "label": "Original (GameCube)",
+          "set": {
+            "button_icons": "original"
+          }
+        }
+      ],
+      "defaults": {
+        "button_icons": "auto"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "id": "Video"
+    },
+    {
+      "id": "Controls"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "4.5"
+      }
+    }
+  }
+}

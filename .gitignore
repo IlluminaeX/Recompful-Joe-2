@@ -1,0 +1,15 @@
+# Copyrighted game data and third-party tools — never commit
+orig/
+tools/
+build/
+*.iso
+*.rvz
+reference/
+# made by running the game
+keys.txt
+shadercache/
+shaderlist.txt
+saves/
+dist/
+python/
+SDL3.dll

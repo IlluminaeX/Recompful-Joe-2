@@ -5,6 +5,7 @@ compile that into recompful.dll with the bundled clang. Nothing from the game is
 Prints "STEP name" and "PROGRESS 0..100" lines for the launcher; exit code 0 = ready."""
 import argparse, glob, hashlib, os, shutil, subprocess, sys, time
 
+WIN = sys.platform == "win32"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAME_ID = b"G2VE08"
 
@@ -20,21 +21,26 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--iso"); ap.add_argument("--data", required=True); ap.add_argument("--check", action="store_true"); ap.add_argument("--force", action="store_true")
 a = ap.parse_args()
 
-dtk = find(os.path.join(ROOT, "tools", "dtk.exe"))
-toolchain = find(os.path.join(ROOT, "tools", "llvm"), os.path.join(ROOT, "tools", "llvm-mingw-*"))
-implib = find(os.path.join(ROOT, "libwiiboot.dll.a"), os.path.join(ROOT, "build", "native", "libwiiboot.dll.a"))
+if WIN:
+    dtk = find(os.path.join(ROOT, "tools", "dtk.exe"))
+    toolchain = find(os.path.join(ROOT, "tools", "llvm"), os.path.join(ROOT, "tools", "llvm-mingw-*"))
+    implib = find(os.path.join(ROOT, "libwiiboot.dll.a"), os.path.join(ROOT, "build", "native", "libwiiboot.dll.a"))
+else:   # Linux: dtk and clang come from tools/ if bundled, else the system; the exe itself is the "import library"
+    dtk = find(os.path.join(ROOT, "tools", "dtk")) or shutil.which("dtk")
+    toolchain = find(os.path.join(ROOT, "tools", "llvm"))
+    implib = find(os.path.join(ROOT, "recompful-joe-2"), os.path.join(ROOT, "build", "linux", "recompful-joe-2"))
 dsy = find(os.path.join(ROOT, "tools", "dolphin-sys", "totaldb.dsy"))
 inc = os.path.join(ROOT, "wiikit", "runtime")
 data = os.path.abspath(a.data)
 orig = os.path.join(data, "orig")
 work = os.path.join(data, "work")
-dll = os.path.join(data, "recompful.dll")
+dll = os.path.join(data, "recompful.dll" if WIN else "recompful.so")
 stampf = os.path.join(data, "recompful.stamp")
 
 def stamp():
     h = hashlib.sha256()
-    for p in (implib, os.path.join(inc, "ppc.h")):
-        h.update(open(p, "rb").read())
+    for p in (implib if WIN else None, os.path.join(inc, "ppc.h")):
+        if p: h.update(open(p, "rb").read())
     return h.hexdigest()[:16] + ":" + GAME_ID.decode()
 
 def ready():
@@ -50,7 +56,7 @@ if a.force:
         try: os.remove(p)
         except OSError: pass
 
-for name, p in (("dtk.exe", dtk), ("the compiler", toolchain), ("libwiiboot.dll.a", implib), ("totaldb.dsy", dsy)):
+for name, p in (("dtk", dtk), ("the compiler", toolchain if WIN else (toolchain or shutil.which("clang++"))), ("the runtime exe", implib), ("totaldb.dsy", dsy)):
     if not p: say(f"ERROR missing {name} in {ROOT}"); sys.exit(2)
 
 def disc_id():
@@ -102,7 +108,7 @@ say("PROGRESS 72")
 # 4. compile
 say("STEP Compiling the game for your PC (about a minute)")
 cmd = [py, "-X", "utf8", "-B", os.path.join(ROOT, "vj", "build_module.py"), "--src", src, "--runtime-include", inc,
-       "--module-cpp", os.path.join(ROOT, "vj", "module.cpp"), "--implib", implib, "--out", dll, "--toolchain", toolchain]
+       "--module-cpp", os.path.join(ROOT, "vj", "module.cpp"), "--implib", implib, "--out", dll] + (["--toolchain", toolchain] if toolchain else [])
 p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 for line in p.stdout:
     if line.startswith("PROGRESS"):

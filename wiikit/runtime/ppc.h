@@ -35,10 +35,12 @@
 // The recompiled code can live in a DLL (the game module) that the runtime
 // exe loads: the exe exports the services below (PPC_BUILD_EXE), the module
 // imports them (PPC_BUILD_MODULE).
-#if defined(PPC_BUILD_EXE)
+#if defined(_WIN32) && defined(PPC_BUILD_EXE)
 #define PPC_API __declspec(dllexport)
-#elif defined(PPC_BUILD_MODULE)
+#elif defined(_WIN32) && defined(PPC_BUILD_MODULE)
 #define PPC_API __declspec(dllimport)
+#elif !defined(_WIN32) && (defined(PPC_BUILD_EXE) || defined(PPC_BUILD_MODULE))
+#define PPC_API __attribute__((visibility("default")))   // ELF: the exe exports (-rdynamic), the .so resolves at dlopen
 #else
 #define PPC_API
 #endif

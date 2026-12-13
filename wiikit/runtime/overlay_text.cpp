@@ -1,6 +1,6 @@
 #include "overlay_text.h"
 #include <algorithm>
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(WIIKIT_SDL_TEXT)
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -168,6 +168,6 @@ int ov_render(const std::vector<OvLine>& lines, int width, int row_h, int px, st
     DeleteDC(dc);
     return height;
 }
-#else
-int ov_render(const std::vector<OvLine>&, int, int, int, std::vector<uint8_t>&) { return 0; }
+#elif !defined(WIIKIT_SDL_TEXT)
+int ov_render(const std::vector<OvLine>&, int, int, int, std::vector<uint8_t>&) { return 0; }   // no text backend built
 #endif

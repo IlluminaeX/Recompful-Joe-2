@@ -33,6 +33,16 @@ bool ppc_module_load(const char* path) {
     g_ppc_module = fn();
     return g_ppc_module != nullptr;
 }
+#else
+#include <dlfcn.h>
+bool ppc_module_load(const char* path) {
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { std::fprintf(stderr, "wiikit: cannot load the game module %s (%s)\n", path, dlerror()); return false; }
+    auto fn = (const PPCModule* (*)())dlsym(h, "ppc_module");
+    if (!fn) { std::fprintf(stderr, "wiikit: %s is not a game module\n", path); return false; }
+    g_ppc_module = fn();
+    return g_ppc_module != nullptr;
+}
 #endif
 
 uint8_t* g_mem = nullptr;

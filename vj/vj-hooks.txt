@@ -1,3 +1,5 @@
 # Viewtiful Joe 2: the functions vj/vj.cpp replaces, on top of
 # wiikit/runtime/hooks.txt.
 vj_write_console       # the GCC C library's console output, (buf, len): printf, OSReport
+vj_frame               # called once a frame from main: savestates
+vj_60hz                # European disc: the start-up routine that asks "Would you like to display in 60Hz mode?"

@@ -1,0 +1,10 @@
+addr	name	evidence (found by matching the US functions' code in the European DOL; same functions as names-manual.tsv)
+80003100	__start	the DOL entry point
+802648D8	PPCHalt	sync, then an endless nop / li r3,0 loop
+80266AE4	OSLoadContext	0x80 after OSSaveContext (signature); lmw from the context, then rfi
+80269680	RealMode	clrlwi; mtsrr0; mfmsr; rlwinm; mtsrr1; rfi
+8026B49C	OSCreateThread	writes the 0xDEADBABE stack magic (the other user is __OSThreadInit)
+802B1264	vj_write_console	the console output, (buf, len) -> len: the only caller of both InitializeUART and WriteUARTN (signatures). GCC C library (SN ProDG), not MSL __write_console
+802B12C0	vj_write	write(fd, buf, len), 0x5C after the console function (same layout as game 1)
+80200E58	vj_frame	main calls it once a frame and goes on while it returns non-zero; the savestate point (same call site in main as US 801FDEAC)
+80245F44	vj_60hz	the 60 Hz question: a state machine run once a frame at start-up (byte 2 state, byte 3 answer), returns 1 when done

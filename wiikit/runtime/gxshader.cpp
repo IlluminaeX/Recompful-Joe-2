@@ -34,6 +34,7 @@ const char* VS_HEAD = R"(#version 450 core
 // a uniform block, not a storage buffer: the renderer rewrites it between
 // draws, and drivers stream uniform updates without waiting for the GPU
 layout(std140, binding = 0) uniform XFMem { uvec4 xf4[0x416]; };
+layout(location = 0) uniform float u_wx;      // widescreen: the clip x of this draw is scaled by it (1 = as the game made it)
 uint XU(uint a) { return xf4[a >> 2][a & 3u]; }
 layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_nrm;
@@ -89,6 +90,7 @@ void main() {
     float p0 = X(0x1020u), p1 = X(0x1021u), p2 = X(0x1022u), p3 = X(0x1023u), p4 = X(0x1024u), p5 = X(0x1025u);
     if (XU(0x1026u) == 0u) clip = vec4(p0 * pos.x + p1 * pos.z, p2 * pos.y + p3 * pos.z, p4 * pos.z + p5, -pos.z);
     else clip = vec4(p0 * pos.x + p1, p2 * pos.y + p3, p4 * pos.z + p5, 1.0);
+    clip.x *= u_wx;
     // GX clip z runs from -w (near) to 0 (far); the viewport maps it to
     // farZ + zRange * z / w, in units of 2^24
     clip.z = clip.w * (X(0x101Fu) / 16777216.0) + clip.z * (X(0x101Cu) / 16777216.0);

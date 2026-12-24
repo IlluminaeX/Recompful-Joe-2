@@ -68,6 +68,14 @@
     X(PFNGLCREATETEXTURESPROC, glCreateTextures)                                                    \
     X(PFNGLTEXTURESTORAGE2DPROC, glTextureStorage2D)                                                \
     X(PFNGLTEXTURESUBIMAGE2DPROC, glTextureSubImage2D)                                              \
+    X(PFNGLGENERATETEXTUREMIPMAPPROC, glGenerateTextureMipmap)                                        \
+    X(PFNGLDISPATCHCOMPUTEPROC, glDispatchCompute)                                                  \
+    X(PFNGLBINDIMAGETEXTUREPROC, glBindImageTexture)                                                \
+    X(PFNGLMEMORYBARRIERPROC, glMemoryBarrier)                                                      \
+    X(PFNGLCOPYIMAGESUBDATAPROC, glCopyImageSubData)                                                \
+    X(PFNGLPROGRAMUNIFORM1FPROC, glProgramUniform1f)                                                \
+    X(PFNGLPROGRAMUNIFORM2FPROC, glProgramUniform2f)                                                \
+    X(PFNGLPROGRAMUNIFORM4FPROC, glProgramUniform4f)                                                \
     X(PFNGLTEXTUREPARAMETERIPROC, glTextureParameteri)                                              \
     X(PFNGLBINDTEXTUREUNITPROC, glBindTextureUnit)                                                  \
     X(PFNGLDELETETEXTURESPROC, glDeleteTextures)                                                    \

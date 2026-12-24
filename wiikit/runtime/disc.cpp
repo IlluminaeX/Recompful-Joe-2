@@ -8,6 +8,7 @@
 // out the same way, as a whole, but its offsets are in bytes where a Wii
 // partition's are shifted right by 2.
 #include "disc.h"
+#include "achieve.h"
 #include "rt.h"
 #include <algorithm>
 #include <cstring>
@@ -102,6 +103,7 @@ size_t disc_read(uint64_t off, void* dst, size_t n) {
         static const char* log = std::getenv("WIIKIT_DISCLOG");
         if (log && !std::strcmp(log, "all"))
             rt_log("disc: %s +%llX %llX", it->path.c_str(), (unsigned long long)(a - it->off), (unsigned long long)(b - a));
+        if (a == it->off) achieve_disc_file(it->path);   // a file is being read from its start
         if (!f) {
             if (log && std::strcmp(log, "all")) rt_log("disc: %s", it->path.c_str());
             f = std::fopen(it->path.c_str(), "rb");

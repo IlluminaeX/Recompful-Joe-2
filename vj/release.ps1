@@ -16,7 +16,7 @@ Get-ChildItem $D -Force | Where-Object { $_.Name -ne 'data' } | Copy-Item -Desti
 
 # ---- audit: nothing from the game, nothing the player made --------------------------------------------
 $bad = @()
-$names = '^(recompful\.(dll|stamp|ini)|symbols\.tsv|launcher\.cfg|run\.log|setup\.log|keys\.txt\.bak|MemoryCard.*|.*\.(iso|rvz|gcm|wia|ciso|gcz|dol|raw|gci|sav|eff|dat|bnr|rel|pdb))$'
+$names = '^(recompful\.(dll|stamp|ini)|symbols\.tsv|launcher\.cfg|run\.log|setup\.log|keys\.txt\.bak|MemoryCard.*|.*\.(iso|rvz|gcm|wia|ciso|gcz|dol|raw|gci|sav|eff|efc|dat|bnr|rel|pdb))$'
 Get-ChildItem $S -Recurse -Force -File | ForEach-Object {
     $rel = $_.FullName.Substring($S.Length + 1)
     if ($_.Name -match $names -and $_.Name -ne 'keys.txt') { $bad += "forbidden file: $rel" }

@@ -27,9 +27,9 @@ bool ppc_module_load(const char* path) {
     std::wstring w(n > 0 ? n - 1 : 0, L'\0');
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path, -1, w.data(), n);
     HMODULE h = LoadLibraryW(w.c_str());
-    if (!h) { std::fprintf(stderr, "wiikit: cannot load the game module %s (error %lu)\n", path, GetLastError()); return false; }
+    if (!h) { std::fprintf(stderr, "wiikit: cannot load the game module %s (error %lu)\n", rt_file(path), GetLastError()); return false; }
     auto fn = (const PPCModule* (*)())GetProcAddress(h, "ppc_module");
-    if (!fn) { std::fprintf(stderr, "wiikit: %s is not a game module\n", path); return false; }
+    if (!fn) { std::fprintf(stderr, "wiikit: %s is not a game module\n", rt_file(path)); return false; }
     g_ppc_module = fn();
     return g_ppc_module != nullptr;
 }
@@ -88,6 +88,27 @@ void ppc_call_indirect(PPCContext& c, uint32_t addr) {
         std::exit(1);
     }
     f(c);
+}
+
+// Goes on in the function that holds `addr`, a return point, until it returns. The
+// nearest entry at or below it that knows the point takes it; a hooked function is
+// entered as its recompiled original.
+void ppc_resume(PPCContext& c, uint32_t addr) {
+    size_t lo = 0, hi = g_ppc_nfuncs;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (g_ppc_funcs[mid].addr <= addr) lo = mid + 1; else hi = mid;
+    }
+    for (int tries = 0; lo > 0 && tries < 64; ++tries) {
+        const uint32_t entry = g_ppc_funcs[--lo].addr;
+        PPCFunc f = g_ppc_funcs[lo].fn;
+        for (const PPCHook* h = g_ppc_hooks; h->name; ++h)
+            if (h->addr == entry) { f = h->orig; break; }
+        c.resume = addr;
+        f(c);
+        if (!c.resume) return;               // taken
+    }
+    rt_die("cannot resume at %08X", addr);
 }
 
 PPCFunc ppc_hook(const char* name, PPCFunc fn) {

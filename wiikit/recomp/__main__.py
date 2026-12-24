@@ -184,6 +184,7 @@ def generate(img, out, per_file=8000, comments=True, hook_files=(), modules=(), 
         title = unit.name if e == unit.start else f"{unit.name}+0x{e - unit.start:X}"
         cname = f"orig_{e:08X}" if e in hooks else E.fname(e)
         lines = [f"// {cw.demangle(title)}", f"void {cname}(PPCContext& c) {{"]
+        returns = []                      # where this function's calls come back to
         for a, ins in body:
             if a in labels:
                 lines.append(f"L_{a:08X}:")
@@ -195,11 +196,21 @@ def generate(img, out, per_file=8000, comments=True, hook_files=(), modules=(), 
             note = f"  // {a:08X} {_text(ins, a)}" if comments else ""
             lines.append("    " + code[0] + note)
             lines.extend("    " + x for x in code[1:])
+            if ins.op in ("b", "bc", "bclr", "bcctr") and ins.f["LK"]:
+                returns.append(a + 4)
+                lines.append(f"R_{a + 4:08X}: ;")
         last = body[-1][1] if body else None
         if last is None or not E.terminates(last):
             lines.append("    " + fn.jump(unit.end, unit.end) if unit.end in entries else
                          f'    ppc_unimplemented(c, 0x{unit.end:08X}u, "fell off the end"); return;')
         lines.append("}\n")
+        # c.resume: go on from a return point (a savestate rebuilding a thread's host
+        # stack, ppc_resume). A function without that point returns at once.
+        if returns:
+            cases = "\n".join(f"        case 0x{r:08X}u: c.resume = 0; goto R_{r:08X};" for r in returns)
+            lines.insert(2, f"    if (c.resume) [[unlikely]] switch (c.resume) {{\n{cases}\n        default: return;\n    }}")
+        else:
+            lines.insert(2, "    if (c.resume) [[unlikely]] return;")
         buf.append("\n".join(lines))
         count += len(body)
         n_ins += len(body)

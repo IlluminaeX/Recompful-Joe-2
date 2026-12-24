@@ -24,6 +24,7 @@
 // The polyphase coefficients live in the DSP's ROM; Dolphin's free
 // dsp_coef.bin has them (ax_load_coefs). Without it the resampler is linear.
 #include "rt.h"
+#include "savestate.h"
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
@@ -696,4 +697,10 @@ void ax_command_list(uint32_t addr) {
             return;
         }
     }
+}
+
+// savestates: what AX keeps between frames
+void ax_state(StateIO& s) {
+    s.v(coefs); s.v(have_coefs);
+    s.v(last_main_volume); s.v(last_aux_volume); s.v(compressor_pos); s.v(ax_frame);
 }

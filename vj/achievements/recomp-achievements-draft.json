@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "game": "recompful-joe-2",
+  "source": "events",
+  "console": "",
+  "copies": [],
+  "achievements": [
+    {"id": 1, "title": "Roll Credits", "description": "Watch the ending of the game", "points": 25, "type": "win", "event": "movie_endingu"}
+  ]
+}

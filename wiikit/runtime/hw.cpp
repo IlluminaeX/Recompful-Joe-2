@@ -25,6 +25,7 @@
 #include "disc.h"
 #include "memcard.h"
 #include "rt.h"
+#include "savestate.h"
 #include <memory>
 #include "video.h"
 #include <chrono>
@@ -407,6 +408,7 @@ std::string uart_line;
 
 void sram_init() {
     std::memset(sram, 0, sizeof sram);
+    sram[0x12] = (uint8_t)g_gc_language;             // OSGetLanguage reads this (multi-language discs choose their text by it)
     sram[0x13] = 0x2C;                               // flags as Dolphin's default: sound stereo, etc.
     uint16_t sum = 0, inv = 0;
     for (int i = 0x0C; i < 0x14; i += 2) {
@@ -968,7 +970,7 @@ void hw_attach_card(const char* path, bool japanese) {
     for (int i = 0; i < 12; ++i) { sram[0x14 + i] = id[i]; sum += id[i]; }
     sram[0x3A] = (uint8_t)~sum;
     exi[0].csr |= 0x800;                             // EXTINT: a card was inserted
-    rt_log("card: slot A is %s", path);
+    rt_log("card: slot A is %s", rt_file(path));
 }
 
 std::chrono::steady_clock::time_point di_tick() {    // a disc command's end
@@ -1077,6 +1079,40 @@ void hw_vi_preset(bool pal) {
     vi[0x19] = 430;                                  //      pixel 430
     vi[0x1A] = 0x1000 | 1;                           // DI1: enabled, line 1
     vi[0x1B] = 1;
+}
+
+// ---- savestates --------------------------------------------------------------------------------
+// The SRAM stays as it is (the console's settings), and so does the memory card: only
+// what the game has in memory goes back.
+bool hw_quiet() {
+    return !di_busy && !ar_busy && !card_dma && !ai_in_handler && gx_quiet();
+}
+
+void hw_state(StateIO& s) {
+    s.v(g_regs);
+    s.v(pi_mask);
+    s.v(vi); s.v(vi_frame_tb);
+    s.v(dsp_cr); s.v(dsp_ucode); s.seq(dsp_to_cpu); s.v(dsp_from_cpu); s.v(dsp_boot_mails);
+    s.v(dsp_cmdlist_next); s.v(dsp_frames); s.v(dsp_ar);
+    s.seq(aram);
+    s.v(ai_dma_on); s.time(ai_dma_next); s.time(ai_dma_block_start);
+    int64_t period = ai_dma_period.count();
+    s.v(period);
+    ai_dma_period = std::chrono::nanoseconds(period);
+    s.v(ai_cr); s.v(ai_frames_then); s.v(ai_stale_run); s.v(ai_big_blocks); s.time(ai_wait_from);
+    s.v(ai_count_base); s.v(ai_start_tb);
+    s.v(exi); s.v(ipl_cmd); s.v(ipl_cursor);
+    s.v(di);
+    s.v(si_comcsr); s.v(si_sr); s.v(si_poll); s.v(si_out); s.v(si_in);
+    s.v(gather); s.v(gathered);
+    gx_state(s);
+    ax_state(s);
+    if (s.loading) {                                 // what VI's writes told the window
+        video_set_stride((uint32_t)(vi[0x24] >> 8 & 0x7F) * 32);
+        if (uint32_t acv = vi[0x00] >> 4 & 0x3FF) video_set_lines(acv * (vi[0x01] & 4 ? 1 : 2));
+        uint32_t t = (uint32_t)vi[0x0E] << 16 | vi[0x0F];
+        video_set_xfb((t & 0xFFFFFF) << (t >> 28 & 1 ? 5 : 0));
+    }
 }
 
 void hw_run_locked(const std::function<void()>& fn) {

@@ -1,5 +1,8 @@
 // wiikit runtime — a GameCube memory card in slot A. See memcard.h.
+#include "rt.h"
 #include "memcard.h"
+#include "achieve.h"
+#include <chrono>
 #include <algorithm>
 #include <cstring>
 #include <ctime>
@@ -116,7 +119,7 @@ void MemCard::persist(uint32_t at, uint32_t len) {
     bool ok = std::fseek(file_, long(at), SEEK_SET) == 0 &&
               std::fwrite(flash_.data() + at, 1, len, file_) == len && std::fflush(file_) == 0;
     if (!ok) {
-        std::fprintf(stderr, "card: cannot write %u bytes at 0x%X to %s\n", len, at, path_.c_str());
+        std::fprintf(stderr, "card: cannot write %u bytes at 0x%X to %s\n", len, at, rt_file(path_.c_str()));
         status_ |= cmd_ == CMD_PROGRAM ? ST_PROGRAM_ERR : ST_ERASE_ERR;
     }
 }
@@ -151,6 +154,8 @@ void MemCard::select(bool on) {
         return;
     }
     // deselect ends a command: erase and program take effect here
+    static const bool dbg = std::getenv("WIIKIT_CARDDBG") != nullptr;
+    if (dbg && cmd_ != 0xFF && cmd_ != CMD_STATUS && cmd_ != CMD_ID) std::fprintf(stderr, "card: cmd %02X addr %06X len %u%s\n", cmd_, addr_, pos_, cmd_ == CMD_PROGRAM ? " PROGRAM" : cmd_ == CMD_ERASE ? " ERASE" : "");
     uint32_t mask = uint32_t(flash_.size() - 1);
     if (cmd_ == CMD_ERASE && pos_ >= 3) {
         uint32_t at = addr_ & mask & ~(BLOCK - 1);
@@ -206,7 +211,16 @@ uint8_t MemCard::byte(uint8_t in) {
         if (i == 1) { addr_ = uint32_t(in & 0x7F) << 17; return 0xFF; }
         if (i == 2) { addr_ |= uint32_t(in) << 9; return 0xFF; }
         if (i == 3) { addr_ |= uint32_t(in & 3) << 7; return 0xFF; }
-        if (i == 4) { addr_ |= in & 0x7F; return 0xFF; }
+        if (i == 4) {
+            addr_ |= in & 0x7F;
+            if (cmd_ == CMD_READ && addr_ >= 0xA000) {   // file data (not the directory): a save is being loaded; one message per burst of reads
+                static auto last = std::chrono::steady_clock::time_point{};
+                auto now = std::chrono::steady_clock::now();
+                if (now - last > std::chrono::seconds(5)) achieve_save_loaded();
+                last = now;
+            }
+            return 0xFF;
+        }
         if (cmd_ == CMD_PROGRAM) {
             if (page_.size() < 0x80) page_.push_back(in);
             return 0xFF;

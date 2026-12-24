@@ -6,7 +6,7 @@ Prints "STEP name" and "PROGRESS 0..100" lines for the launcher; exit code 0 = r
 import argparse, glob, hashlib, os, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GAME_ID = b"G2VE08"
+DISCS = {b"G2VE08": "US", b"G2VP08": "Europe"}   # the game ids this port builds from
 
 def say(*a): print(*a, flush=True)
 
@@ -31,11 +31,31 @@ work = os.path.join(data, "work")
 dll = os.path.join(data, "recompful.dll")
 stampf = os.path.join(data, "recompful.stamp")
 
+def disc_id():   # the game id of the extracted disc (orig/sys/boot.bin)
+    try: return open(os.path.join(orig, "sys", "boot.bin"), "rb").read(6)
+    except OSError: return b""
+
+def iso_id():   # the game id of the disc image the player chose, read without extracting the whole disc
+    tmp = os.path.join(data, "disc-id.tmp")
+    try:
+        os.makedirs(data, exist_ok=True)
+        subprocess.run([dtk, "vfs", "cp", a.iso + ":sys/boot.bin", tmp], capture_output=True)
+        return open(tmp, "rb").read(6)
+    except OSError: return b""
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+
 def stamp():
+    # everything that ends up in recompful.dll: a change to any of these must rebuild it after an update
     h = hashlib.sha256()
-    for p in (implib, os.path.join(inc, "ppc.h")):
-        h.update(open(p, "rb").read())
-    return h.hexdigest()[:16] + ":" + GAME_ID.decode()
+    here = os.path.dirname(os.path.abspath(__file__))
+    files = [implib, os.path.join(inc, "ppc.h"), os.path.join(inc, "hooks.txt")]
+    for n in ("vj-hooks.txt", "module.cpp", "build_module.py", "names.py", "names-manual.tsv", "names-manual-eu.tsv", "sigmatch.py", "setup.py"):
+        files.append(os.path.join(here, n))
+    for p in files:
+        if p and os.path.exists(p): h.update(os.path.basename(p).encode() + open(p, "rb").read())
+    return h.hexdigest()[:16] + ":" + disc_id().decode("ascii", "replace")
 
 def ready():
     return (os.path.exists(os.path.join(orig, "sys", "boot.bin")) and os.path.exists(dll) and
@@ -43,6 +63,9 @@ def ready():
 
 if a.check:
     say("ready" if ready() else "needs-setup"); sys.exit(0 if ready() else 3)
+if a.iso and os.path.exists(a.iso) and dtk and ready():
+    w = iso_id()   # a disc of the other region than the one built: build again from this one
+    if w in DISCS and w != disc_id(): a.force = True
 if ready() and not a.force:
     say("PROGRESS 100"); sys.exit(0)
 if a.force:
@@ -53,12 +76,9 @@ if a.force:
 for name, p in (("dtk.exe", dtk), ("the compiler", toolchain), ("libwiiboot.dll.a", implib), ("totaldb.dsy", dsy)):
     if not p: say(f"ERROR missing {name} in {ROOT}"); sys.exit(2)
 
-def disc_id():
-    try: return open(os.path.join(orig, "sys", "boot.bin"), "rb").read(6)
-    except OSError: return b""
-
 # 1. extract
-if disc_id() != GAME_ID:
+want = iso_id() if a.iso and os.path.exists(a.iso) else b""
+if disc_id() not in DISCS or (want in DISCS and want != disc_id()):
     if not a.iso or not os.path.exists(a.iso): say("WRONG choose your game disc first"); sys.exit(2)
     say("STEP Extracting the game files from your disc"); say("PROGRESS 2")
     shutil.rmtree(orig, ignore_errors=True)
@@ -75,9 +95,9 @@ if disc_id() != GAME_ID:
     if p.returncode or not os.path.exists(os.path.join(orig, "sys", "boot.bin")):
         shutil.rmtree(orig, ignore_errors=True); say("WRONG that file is not a readable GameCube disc image" if "not an archive" in err else "ERROR extraction failed: " + err[-300:]); sys.exit(2)
     gid = disc_id()
-    if gid != GAME_ID:
+    if gid not in DISCS:
         shutil.rmtree(orig, ignore_errors=True)
-        say(f"WRONG that disc is {gid.decode('ascii','replace')}, not Viewtiful Joe 2 (US, {GAME_ID.decode()})"); sys.exit(2)
+        say(f"WRONG that disc is {gid.decode('ascii','replace')}, not Viewtiful Joe 2 (US G2VE08 or Europe G2VP08)"); sys.exit(2)
 say("PROGRESS 60")
 
 py = sys.executable

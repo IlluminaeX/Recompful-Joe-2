@@ -15,9 +15,11 @@
 // the window allows.
 #include "video.h"
 #include "glyphs.h"
+#include "achieve.h"
 #include "overlay_text.h"
 #include "gl.h"
 #include "rt.h"
+#include "savestate.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
@@ -109,14 +111,24 @@ bool ps_valid = false;
 uint32_t sampler_mode[8][2];
 bool sampler_set[8];
 
-struct Tex { GLuint name = 0; int w = 0, h = 0, levels = 0; };
+struct Tex { GLuint name = 0; int w = 0, h = 0, levels = 0; bool wide = true; };   // wide: made for the 16:9 picture (else a 4:3 one in the middle 3/4)
 std::unordered_map<uint32_t, Tex> texs;            // decoded textures, by id
 std::unordered_map<uint32_t, Tex> efb_copies;      // EFB copies to texture, by address
 std::unordered_map<uint32_t, Tex> xfbs;            // EFB copies to the XFB, by address
 uint64_t map_src[8];                               // per map: texture id, or 1 << 32 | EFB copy address
 uint32_t last_xfb = 0;
+int pic_w = 640;                                   // the width of the game's picture in the EFB (its XFB copies: 512 in Viewtiful Joe)
+bool frame_wide = false;                           // a 3D view (or a copy of one) was drawn since the last XFB copy
+extern FILE* vp_log;
+bool vp_logging();
 std::atomic<uint32_t> xfb_stride{1280};                 // bytes per XFB line (VI HSR)
 std::unordered_map<uint32_t, uint64_t> xfb_copied_at;   // the present count at each XFB's last EFB copy
+uint64_t xfb_serial = 0;
+int cine_bits = 0;      // this picture so far: 1 = a full-width bar at the top, 2 = one at the bottom (film strip / letterbox)
+float bar_lo[2] = {1e9f, 1e9f}, bar_hi[2] = {-1e9f, -1e9f};   // how far across the top / bottom bar reaches so far
+bool xfb_cine = false;  // the last picture copied to the XFB had both bars: a cutscene                                 // counts the GPU's copies to an XFB (a new picture)
+std::unordered_map<uint32_t, uint64_t> xfb_mem_sum;     // a sample of each XFB's guest memory at its last EFB copy
+uint64_t xfb_mem_hash(uint32_t xa);
 Tex cpu_xfb;                                            // an XFB the CPU wrote (a movie decoder), as RGBA
 std::unordered_map<std::string, GLuint> programs;       // by the registers that shape the code (gx_shader_key)
 // by the code itself: registers a game rewrites with bits the generator
@@ -354,11 +366,22 @@ void efb_dump(const char* tag) {
     write_png(name, EFB_W * S, EFB_H * S, px.data());
 }
 
+uint64_t xfb_mem_hash(uint32_t xa) {   // every 16th word of the XFB in guest memory
+    if (xa < 0x1000 || xa >= 0x01800000) return 0;
+    size_t nbytes = (size_t)(xfb_stride.load() / 2) * std::clamp<uint32_t>(vi_lines.load(), 240, 576) * 2;
+    nbytes = std::min<size_t>(nbytes, 0x01800000 - xa);
+    const uint64_t* q = (const uint64_t*)(g_mem + virt(xa));
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < nbytes / 8; i += 16) h = (h ^ q[i]) * 1099511628211ull;
+    return h;
+}
+
 void efb_copy(uint32_t v) {
     int x = (int)(bp[0x49] & 0x3FF), y = (int)(bp[0x49] >> 10 & 0x3FF);
     int w = (int)(bp[0x4A] & 0x3FF) + 1, h = (int)(bp[0x4A] >> 10 & 0x3FF) + 1;
     uint32_t dest = (bp[0x4B] & 0xFFFFFF) << 5;
     glDisable(GL_SCISSOR_TEST);
+    if (vp_logging()) std::fprintf(vp_log, "f%llu COPY %s %d,%d %dx%d dest %06X fmt %u half %d clear %d\n", (unsigned long long)cnt.frames, (v >> 14 & 1) ? "XFB" : "tex", x, y, w, h, dest, v >> 3 & 15, (int)(v >> 9 & 1), (int)(v >> 11 & 1));
     if (efb_dumping()) {
         char tag[64];
         std::snprintf(tag, sizeof tag, "copy_%06X_%d_%d_%dx%d", v, x, y, w, h);
@@ -366,12 +389,20 @@ void efb_copy(uint32_t v) {
     }
     if (v >> 14 & 1) {                                           // to the XFB
         Tex& t = xfbs[dest];
+        t.wide = true;   // (the 4:3-crop idea was dropped: 2D is squeezed by viewport + scissor in draw())
+        if (x == 0 && w >= 256) pic_w = w;
+        frame_wide = false;
         ensure_tex(t, w * S, h * S, 1);
         glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
         glBlitNamedFramebuffer(efb_fbo, copy_fbo, x * S, y * S, (x + w) * S, (y + h) * S, 0, 0, w * S, h * S,
                                GL_COLOR_BUFFER_BIT, GL_NEAREST);
         last_xfb = dest;
         xfb_copied_at[dest] = cnt.presents;
+        ++xfb_serial;
+        xfb_cine = cine_bits == 3;
+        cine_bits = 0;
+        for (int b = 0; b < 2; ++b) bar_lo[b] = 1e9f, bar_hi[b] = -1e9f;
+        xfb_mem_sum[dest] = xfb_mem_hash(dest);   // EFB copies don't write guest memory: a change later is the CPU's
         ++cnt.frames;
     } else {                                                     // to a texture
         bool half = v >> 9 & 1;
@@ -513,7 +544,7 @@ void warm_read(const std::string& path) {
         warming.emplace(std::move(source), std::move(w));
         ++queued;
     }
-    rt_log("video: shader list %s: %zu programs, %zu to link%s", path.c_str(), lines, queued,
+    rt_log("video: shader list %s: %zu programs, %zu to link%s", rt_file(path.c_str()), lines, queued,
            bad ? (", " + std::to_string(bad) + " lines not understood").c_str() : "");
 }
 
@@ -705,7 +736,7 @@ void bind_textures() {
             if (it != efb_copies.end()) name = it->second.name;
         } else {
             auto it = texs.find((uint32_t)map_src[m]);
-            if (it != texs.end()) name = it->second.name;
+            if (it != texs.end()) { name = it->second.name; }
         }
         glBindTextureUnit(m, name);
         int off = (m & 3) + (m >= 4 ? 0x20 : 0);
@@ -728,6 +759,37 @@ void bind_textures() {
     }
 }
 
+// Widescreen. The game draws a 4:3 picture; shown over a 16:9 window it would be stretched. A draw's clip x is
+// scaled instead, so that the picture, stretched to 16:9, is right and the 3D view shows more at the sides:
+// - 3D (perspective) draws into the whole EFB: x * 3/4 (a wider view, nothing stretched);
+// - 2D (orthographic) draws, the HUD, menus, pictures: x * 3/4 as well, so they keep their shape and sit in the
+//   middle 4:3 of the screen;
+// - what the game draws over the whole screen (fades, flashes: an untextured quad covering all of x) and what
+//   re-draws the EFB copied to a texture (effects) keep x as it is, so that they cover the whole 16:9 picture;
+// - draws to a smaller part of the EFB (a render to a texture) are not touched.
+FILE* vp_log = nullptr;
+bool vp_logging() {
+    static long a = -1, b = -1, st = 1;
+    if (a < 0) {
+        const char* e = std::getenv("WIIKIT_VPLOG");
+        a = 0; b = -1;
+        if (e) { a = std::strtol(e, nullptr, 10); const char* d = std::strchr(e, '-'); b = d ? std::strtol(d + 1, nullptr, 10) : a; const char* k = std::strchr(e, ':'); if (k) st = std::max(1L, std::strtol(k + 1, nullptr, 10)); }
+        if (b >= a && e) vp_log = std::fopen("vplog.txt", "w");
+    }
+    return vp_log && (long)cnt.frames >= a && (long)cnt.frames <= b && (long)cnt.frames % st == 0;
+}
+
+float widescreen_scale(float wd, float ht) {
+    if (!opt.widescreen || !opt.wide_fix) return 1.0f;
+    if (wd < 200.0f || ht < 150.0f) return 1.0f;                // a small render to a texture (half-screen ones are shown whole)
+    const float k = 0.75f;
+    if (xf[0x1026] == 0) return k;                              // perspective (draw() widens the full-picture view)
+    // 2D (HUD, text, backgrounds, the film strip, fades) is drawn as the game made it and the 512 px picture is shown over
+    // all of 16:9, so it fills the screen and sits at the real edges. The same rule for every 2D draw: nothing is
+    // classified per draw, so nothing can flip from one frame to the next
+    return 1.0f;
+}
+
 // A VC_DRAW's pieces (each n, then n vertices), drawn with one call.
 void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces) {
     uint32_t n = 0;
@@ -747,14 +809,65 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
 
     int offx = s10(bp[0x59]) * 2, offy = s10(bp[0x59] >> 10) * 2;
     float wd = std::fabs(fx(0x101A)), ht = std::fabs(fx(0x101B));
-    glViewportIndexedf(0, (fx(0x101D) - wd - (float)offx) * (float)S, (fx(0x101E) - ht - (float)offy) * (float)S,
-                       2 * wd * (float)S, 2 * ht * (float)S);
+    // widescreen: the picture (512 px) is shown over all of 16:9, so what the game draws in 2D is stretched with it and
+    // fills the screen; a 3D draw shrinks clip.x to 3/4 (in the shader) so the world keeps its shape and shows more
+    const float wx = widescreen_scale(wd, ht), ui = 1.0f;
+    if (xf[0x1026] != 0 && wd >= 200.0f && ht >= 150.0f && n >= 3) {      // a cutscene's film strip or letterbox bars: 2D, full width, at the top and bottom
+        float xl = 1e9f, xh = -1e9f, yl = 1e9f, yh = -1e9f;
+        for (uint32_t i = 0; i < n; ++i) {
+            const GVtx& v = *reinterpret_cast<const GVtx*>(vtx + (size_t)i * sizeof(GVtx));
+            uint32_t pm = v.mtx[0] * 4u;
+            float ex = fx(pm) * v.pos[0] + fx(pm + 1) * v.pos[1] + fx(pm + 2) * v.pos[2] + fx(pm + 3);
+            float ey = fx(pm + 4) * v.pos[0] + fx(pm + 5) * v.pos[1] + fx(pm + 6) * v.pos[2] + fx(pm + 7);
+            float cxn = fx(0x1020) * ex + fx(0x1021), cyn = fx(0x1022) * ey + fx(0x1023);
+            xl = std::min(xl, cxn); xh = std::max(xh, cxn); yl = std::min(yl, cyn); yh = std::max(yh, cyn);
+        }
+        const float ys = yh - yl;
+        // one full-width bar, or the film strip: tiles exactly half the screen wide and 40 of 448 lines high, which
+        // are added up (nothing looser: backgrounds are tiled too)
+        const float xs = xh - xl;
+        const bool whole = xs > 1.9f && ys > 0.08f && ys < 0.45f;
+        const bool tile = n == 4 && xs > 0.98f && xs < 1.02f && ys > 0.16f && ys < 0.20f;
+        if (whole || tile) {
+            for (int b = 0; b < 2; ++b) {
+                if (b == 0 ? (yh <= 0.95f || yh > 1.02f) : (yl >= -0.95f || yl < -1.02f)) continue;
+                bar_lo[b] = std::min(bar_lo[b], xl);
+                bar_hi[b] = std::max(bar_hi[b], xh);
+                if (bar_lo[b] <= -0.95f && bar_hi[b] >= 0.95f) cine_bits |= 1 << b;
+            }
+        }
+    }
+    const float vcx = fx(0x101D) - (float)offx;
+    const float pc = (float)pic_w * 0.5f;
+    if (vp_logging()) {                                         // debugging: WIIKIT_VPLOG=a-b logs each draw of frames a..b
+        float lo = 1e9f, hi = -1e9f, ylo = 1e9f, yhi = -1e9f;
+        for (uint32_t i = 0; i < n; ++i) {
+            const GVtx& v = *reinterpret_cast<const GVtx*>(vtx + (size_t)i * sizeof(GVtx));
+            uint32_t pm = v.mtx[0] * 4u;
+            float ex = fx(pm) * v.pos[0] + fx(pm + 1) * v.pos[1] + fx(pm + 2) * v.pos[2] + fx(pm + 3);
+            float ez = fx(pm + 8) * v.pos[0] + fx(pm + 9) * v.pos[1] + fx(pm + 10) * v.pos[2] + fx(pm + 11);
+            float c = xf[0x1026] == 0 ? (fx(0x1020) * ex + fx(0x1021) * ez) / (ez != 0 ? -ez : 1) : fx(0x1020) * ex + fx(0x1021);
+            lo = std::min(lo, c); hi = std::max(hi, c);
+            float ey = fx(pm + 4) * v.pos[0] + fx(pm + 5) * v.pos[1] + fx(pm + 6) * v.pos[2] + fx(pm + 7);
+            float cy = xf[0x1026] == 0 ? 0 : fx(0x1022) * ey + fx(0x1023);
+            ylo = std::min(ylo, cy); yhi = std::max(yhi, cy);
+        }
+        uint32_t used = used_maps(); int efbm = 0;
+        for (int m = 0; m < 8; ++m) if ((used >> m & 1) && (map_src[m] >> 32)) efbm |= 1 << m;
+        std::fprintf(vp_log, "f%llu d prim %02X n %u proj %u vp %g,%g %gx%g sc %d..%d,%d..%d maps %X efb %X ndc %.2f..%.2f y %.2f..%.2f wx %g ui %g z %X cm %X P %g %g %g %g\n",
+                     (unsigned long long)cnt.frames, prim, n, xf[0x1026], vcx, fx(0x101E) - offy, wd, ht,
+                     (int)(bp[0x20] >> 12 & 0x7FF) - offx, (int)(bp[0x21] >> 12 & 0x7FF) - offx, (int)(bp[0x20] & 0x7FF) - offy,
+                     (int)(bp[0x21] & 0x7FF) - offy, used, efbm, lo, hi, ylo, yhi, wx, ui, bp[0x40], bp[0x41] & 0xFFF, fx(0x1020), fx(0x1021), fx(0x1022), fx(0x1023));
+    }
+    auto sqx = [&](float x) { return (x * ui + pc * (1 - ui)) * (float)S; };
+    glViewportIndexedf(0, sqx(vcx - wd), (fx(0x101E) - ht - (float)offy) * (float)S, 2 * wd * ui * (float)S, 2 * ht * (float)S);
     int sx0 = (int)(bp[0x20] >> 12 & 0x7FF) - offx, sy0 = (int)(bp[0x20] & 0x7FF) - offy;
     int sx1 = (int)(bp[0x21] >> 12 & 0x7FF) - offx + 1, sy1 = (int)(bp[0x21] & 0x7FF) - offy + 1;
     sx0 = std::max(sx0, 0); sy0 = std::max(sy0, 0); sx1 = std::min(sx1, EFB_W); sy1 = std::min(sy1, EFB_H);
     if (sx1 <= sx0 || sy1 <= sy0) return;
     glEnable(GL_SCISSOR_TEST);
-    glScissor(sx0 * S, sy0 * S, (sx1 - sx0) * S, (sy1 - sy0) * S);
+    { int l = (int)std::lround(sqx((float)sx0)), r = (int)std::lround(sqx((float)sx1));
+      glScissor(l, sy0 * S, r - l, (sy1 - sy0) * S); }
 
     static const GLenum zf[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
     uint32_t zm = bp[0x40];
@@ -804,6 +917,13 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
     }
     set_ps_uniforms();
     bind_textures();
+    glProgramUniform1f(prog, 0, wx);
+    if (std::getenv("WIIKIT_WXLOG") && wx == 1.0f) {   // debugging: draws the widescreen fix leaves alone
+        static FILE* wf = std::fopen("wxlog.txt", "w");
+        std::fprintf(wf, "frame %llu prim %02X n %u vp %g %g proj%u tev %u maps %X efb %d\n", (unsigned long long)cnt.frames, prim, n, wd, ht,
+                     xf[0x1026], (bp[0x00] >> 10 & 15) + 1, used_maps(), (int)((map_src[0] >> 32) != 0));
+        std::fflush(wf);
+    }
 
     if (efb_dumping() && std::getenv("WIIKIT_DRAWLOG")) {         // debugging: where each draw lands
         static FILE* lf = std::fopen("drawlog.txt", "w");
@@ -818,12 +938,12 @@ void draw(uint8_t prim, uint8_t vflags, const uint8_t* pieces, uint32_t npieces)
         else { c[0] = fx(0x1020) * pos[0] + fx(0x1021); c[1] = fx(0x1022) * pos[1] + fx(0x1023);
                c[2] = fx(0x1024) * pos[2] + fx(0x1025); c[3] = 1; }
         std::fprintf(lf, "%ld prim %02X n %u zm %X cm %X pix %X at %X ztex %X fog %X | vp %g %g %g %g %g %g | proj%u %g %g %g %g %g %g | "
-                     "mtx %u obj %g %g %g eye %g %g %g ndc %g %g w %g | tev %u chans %u\n",
+                     "mtx %u obj %g %g %g eye %g %g %g ndc %g %g w %g | tev %u chans %u wx %g\n",
                      (long)cnt.draws, prim, n, bp[0x40], bp[0x41], bp[0x43], bp[0xF3], bp[0xF4], bp[0xF1],
                      fx(0x101A), fx(0x101B), fx(0x101C), fx(0x101D), fx(0x101E), fx(0x101F),
                      xf[0x1026], fx(0x1020), fx(0x1021), fx(0x1022), fx(0x1023), fx(0x1024), fx(0x1025),
                      v0.mtx[0], v0.pos[0], v0.pos[1], v0.pos[2], pos[0], pos[1], pos[2], c[0] / c[3], c[1] / c[3], c[3],
-                     (bp[0x00] >> 10 & 15) + 1, xf[0x1009] & 3);
+                     (bp[0x00] >> 10 & 15) + 1, xf[0x1009] & 3, wx);
     }
     size_t bytes = (size_t)n * sizeof(GVtx);
     // a draw never straddles two quarters; offsets stay whole vertices
@@ -1047,6 +1167,16 @@ Rect picture_rect(float w, float h) {
     if (sh > h) { sh = h; sw = h * aspect; }
     return {(w - sw) / 2, (h - sh) / 2, sw, sh};
 }
+// A picture the game made as a finished 4:3 image (a movie the CPU decoded) sits in the middle 4:3 of a 16:9
+// window, with black at the sides; the 3D scenes are drawn wide already and fill all of it.
+Rect picture_rect(float w, float h, bool four_three) {
+    Rect r = picture_rect(w, h);
+    if (four_three && opt.widescreen) {
+        float nw = r.h * 4.0f / 3;
+        r.x += (r.w - nw) / 2; r.w = nw;
+    }
+    return r;
+}
 
 // The Wii Remote on the mouse and the keyboard. The mouse over the picture
 // is the pointer; the buttons come from a key file (--keys, keys.txt next to
@@ -1095,7 +1225,7 @@ const char* DEFAULT_KEYS =
     "# A gamepad is a Classic Controller too, on the channels in the order the pads are plugged in. Channel 1\n"
     "# takes the keys, the mouse and the first pad at once (Input = Pad or Keyboard: only one of them;\n"
     "# wiiboot --input says the same).\n"
-    "# The pad: its analog triggers are Z (Devil Trigger), its shoulders L and R, Start +, its guide button Home.\n"
+    "# The pad: its analog triggers are Z (swap Joe and Silvia), its shoulders L and R, Start +, its guide button Home.\n"
     "# Face Buttons = Position: the right one is A, the bottom one B, the top one X, the left one Y (the\n"
     "# Classic's own layout); Label: the button labelled A (Cross) is A, B (Circle) B, X (Square) X, Y (Triangle) Y.\n"
     "# Dead Zone: how far the pad's sticks move before they count, of their travel.\n"
@@ -1103,8 +1233,8 @@ const char* DEFAULT_KEYS =
     "Face Buttons = Label\n"
     "Dead Zone    = 0.15\n"
     "# Viewtiful Joe 2: Space jumps, J / left click punch, K / right click kick, F or Tab swaps Joe and Silvia (the game's Z), Q / E the VFX slow and\n"
-    "# Mach speed, Esc or Enter pauses and skips (the game's Start).\n"
-    "A     = Space\n"
+    "# Mach speed, Esc pauses and skips (the game's Start).\n"
+    "A     = Space, Return, Keypad Enter\n"
     "B     = Backspace, C\n"
     "X     = K, Mouse Right\n"
     "Y     = J, Mouse Left\n"
@@ -1112,7 +1242,7 @@ const char* DEFAULT_KEYS =
     "R     = E\n"
     "ZL    = F, Tab\n"
     "ZR    =\n"
-    "Plus  = Escape, Return, Keypad Enter\n"
+    "Plus  = Escape\n"
     "Minus = F, Tab\n"
     "Home  = H\n"
     "Up    = Up\n"
@@ -1169,7 +1299,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
             in_classic = SDL_strcasecmp(sec.c_str(), "Classic Controller") == 0 || SDL_strcasecmp(sec.c_str(), "Classic") == 0;
             has_classic |= in_classic;
             if (!in_classic && SDL_strcasecmp(sec.c_str(), "Wii Remote") != 0 && SDL_strcasecmp(sec.c_str(), "Remote") != 0)
-                rt_log("video: %s:%d: no section [%s] ([Wii Remote], [Classic Controller])", path.c_str(), line, sec.c_str());
+                rt_log("video: %s:%d: no section [%s] ([Wii Remote], [Classic Controller])", rt_file(path.c_str()), line, sec.c_str());
             continue;
         }
         if (in_classic ? !classic : !remote) continue;
@@ -1182,14 +1312,14 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
                 int v = -1;
                 for (int i = 0; i < 3; ++i)
                     if (SDL_strcasecmp(rest.c_str(), names[i]) == 0) v = i;
-                if (v < 0) rt_log("video: %s:%d: Input is Auto, Pad or Keyboard", path.c_str(), line);
+                if (v < 0) rt_log("video: %s:%d: Input is Auto, Pad or Keyboard", rt_file(path.c_str()), line);
                 else keys_input = v;
                 continue;
             }
             if (SDL_strcasecmp(lhs.c_str(), "Face Buttons") == 0) {
                 if (SDL_strcasecmp(rest.c_str(), "Label") == 0) face_by_label = true;
                 else if (SDL_strcasecmp(rest.c_str(), "Position") == 0) face_by_label = false;
-                else rt_log("video: %s:%d: Face Buttons is Position or Label", path.c_str(), line);
+                else rt_log("video: %s:%d: Face Buttons is Position or Label", rt_file(path.c_str()), line);
                 continue;
             }
             if (SDL_strcasecmp(lhs.c_str(), "Dead Zone") == 0) {
@@ -1209,9 +1339,9 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
         }
         if (!b) {
             if (in_classic) rt_log("video: %s:%d: not a Classic Controller button (A B X Y L R ZL ZR Plus Minus Home Up Down Left Right, "
-                                   "Left Stick Up..., Right Stick Up...) or setting (Input, Face Buttons, Dead Zone)", path.c_str(), line);
+                                   "Left Stick Up..., Right Stick Up...) or setting (Input, Face Buttons, Dead Zone)", rt_file(path.c_str()), line);
             else rt_log("video: %s:%d: not a Remote button (A B Up Down Left Right Plus Minus 1 2 Shake Raise; the Nunchuk's "
-                        "C Z Stick Up/Down/Left/Right Walk)", path.c_str(), line);
+                        "C Z Stick Up/Down/Left/Right Walk)", rt_file(path.c_str()), line);
             continue;
         }
         for (size_t p = 0; p <= rest.size();) {
@@ -1228,7 +1358,7 @@ bool parse_keys(const std::string& text, const std::string& path, bool remote, b
             for (const Btn& m : drags)
                 if (SDL_strcasecmp(name.c_str(), m.name) == 0) { k.mouse = m.bits; k.drag = true; }
             if (!k.mouse) k.key = SDL_GetScancodeFromName(name.c_str());
-            if (!k.mouse && k.key == SDL_SCANCODE_UNKNOWN) { rt_log("video: %s:%d: no key named \"%s\"", path.c_str(), line, name.c_str()); continue; }
+            if (!k.mouse && k.key == SDL_SCANCODE_UNKNOWN) { rt_log("video: %s:%d: no key named \"%s\"", rt_file(path.c_str()), line, name.c_str()); continue; }
             bindings.push_back(k);
         }
     }
@@ -1246,7 +1376,7 @@ void load_keys(const std::string& path) {
         if (FILE* out = std::fopen(path.c_str(), "wb")) {
             std::fputs(DEFAULT_KEYS, out);
             std::fclose(out);
-            rt_log("video: wrote the default keys to %s", path.c_str());
+            rt_log("video: wrote the default keys to %s", rt_file(path.c_str()));
         }
     }
     bindings.clear();
@@ -1388,6 +1518,7 @@ void update_pad() {
         return;
     }
     const bool* ks = SDL_GetKeyboardState(nullptr);
+    const bool menu_closed = menu_was_open;
     if (menu_was_open) {   // keys still held from closing the menu (Esc, Enter) do not reach the game until they are released
         menu_was_open = false;
         swallow.clear();
@@ -1458,7 +1589,7 @@ void update_pad() {
         if (hidden) SDL_HideCursor(); else SDL_ShowCursor();
     }
     // WIIKIT_PAD="45:A 50.5:@0.2,-0.1 51:A": at each time (seconds from
-    // start) press buttons for 150 ms (A B 1 2 + - H U D L R, X = shake), or
+    // start) press buttons for 150 ms (A B 1 2 + - H U D L R Z, X = shake), or
     // move the pointer, which stays: reproducible runs for debugging
     static const char* script = std::getenv("WIIKIT_PAD");
     uint32_t scripted = 0;
@@ -1478,9 +1609,9 @@ void update_pad() {
                 q = e;
             } else {
                 for (; *q && *q != ' '; ++q) {
-                    static const char names[] = "AB12+-HUDLR";
+                    static const char names[] = "AB12+-HUDLRZ";
                     static const uint32_t bits[] = {0x0800, 0x0400, 0x0200, 0x0100, 0x0010, 0x1000,
-                                                    0x8000, 0x0008, 0x0004, 0x0001, 0x0002};
+                                                    0x8000, 0x0008, 0x0004, 0x0001, 0x0002, 0x10000};
                     const char* n = std::strchr(names, *q);
                     if (n && t >= at && t < at + 0.15) scripted |= bits[n - names];
                     if (*q == 'X' && t >= at && t < at + 0.15) p.shake = true;
@@ -1499,7 +1630,7 @@ void update_pad() {
     if (mode != INPUT_MODE_PAD) {
         static const uint32_t from_remote[][2] = {{0x0800, CL_A}, {0x0400, CL_B}, {0x0200, CL_X}, {0x0100, CL_Y},
                                                   {0x0010, CL_PLUS}, {0x1000, CL_MINUS}, {0x8000, CL_HOME},
-                                                  {0x0008, CL_UP}, {0x0004, CL_DOWN}, {0x0001, CL_LEFT}, {0x0002, CL_RIGHT}};
+                                                  {0x0008, CL_UP}, {0x0004, CL_DOWN}, {0x0001, CL_LEFT}, {0x0002, CL_RIGHT}, {0x10000, CL_ZL}};
         for (auto& m : from_remote)
             if (scripted & m[0]) cl |= m[1];
         ClassicState& k = c[0];
@@ -1523,23 +1654,338 @@ void update_pad() {
             if (i == 0 && (ps.buttons || ps.lx || ps.ly || ps.rx || ps.ry)) glyphs_used((int)SDL_GetGamepadType(chan_pad[i]));
             merge(c[i], ps);
         }
+    {   // nor do pad buttons still held from the menu (A on Resume, B to close it)
+        static uint32_t held[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            held[i] = menu_closed ? c[i].buttons : held[i] & c[i].buttons;
+            c[i].buttons &= ~held[i];
+        }
+    }
+    if (savestate_wants_skip()) {   // a state to load during a movie: press Start (skip) for the player, on and off
+        c[0].connected = true;
+        if (SDL_GetTicks() % 500 < 150) c[0].buttons |= CL_PLUS;
+    }
     update_rumble();
     std::lock_guard<std::mutex> lk(pad_mx);
     pad = p;
     for (int i = 0; i < 4; ++i) classic[i] = c[i];
 }
 
+void interp_reset();   // defined below with the interpolation
 #include "overlay.inc"
+
+static std::atomic<uint64_t> g_shown{0};   // pictures actually shown (after the frame limit)
+
+// ---- frame interpolation --------------------------------------------------------------------------
+// The game makes 60 pictures a second. With interpolation on, each new picture is kept with the one before it,
+// the motion between the two is estimated on the GPU (block matching on 1/4, 1/2 and full-size luma), and the
+// display shows in-between pictures made by moving pixels along that motion, at the display's rate (or the
+// frame limit's). The price is one game frame of delay (about 17 ms). Where the match is poor (something
+// appears, the scene cuts) the nearer of the two real pictures is shown instead of a blend.
+const char* ME_CS = R"(#version 450 core
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba32f, binding = 0) writeonly uniform image2D outv;
+layout(binding = 0) uniform sampler2D tprev;
+layout(binding = 1) uniform sampler2D tcur;
+layout(binding = 2) uniform sampler2D tvec;
+layout(location = 0) uniform ivec4 u_d;     // analysis size, grid size
+layout(location = 1) uniform ivec4 u_r;     // search range, 1 = start from the coarser level's vectors
+layout(location = 2) uniform float u_lod;
+float luma(sampler2D s, vec2 px) {
+    vec3 c = textureLod(s, (px + 0.5) / vec2(u_d.xy), u_lod).rgb;
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= u_d.z || g.y >= u_d.w) return;
+    ivec2 b0 = g * 8;
+    ivec2 base = ivec2(0);
+    if (u_r.y != 0) base = ivec2(round(textureLod(tvec, (vec2(g) + 0.5) / vec2(u_d.zw), 0.0).xy * vec2(u_d.xy)));
+    float cb[64];
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) cb[y * 8 + x] = luma(tcur, vec2(b0 + ivec2(x, y)));
+    float best = 1e9;
+    ivec2 bd = base;
+    for (int dy = -u_r.x; dy <= u_r.x; ++dy)
+        for (int dx = -u_r.x; dx <= u_r.x; ++dx) {
+            ivec2 d = base + ivec2(dx, dy);
+            float sad = 0.05 * length(vec2(dx, dy));
+            for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x)
+                sad += abs(cb[y * 8 + x] - luma(tprev, vec2(b0 + ivec2(x, y) + d)));
+            if (sad < best) { best = sad; bd = d; }
+        }
+    imageStore(outv, g, vec4(vec2(bd) / vec2(u_d.xy), best / 64.0, 1.0));
+}
+)";
+
+const char* MIX_FS = R"(#version 450 core
+layout(binding = 0) uniform sampler2D tprev;
+layout(binding = 1) uniform sampler2D tcur;
+layout(binding = 2) uniform sampler2D tvec;
+layout(location = 0) uniform vec4 u_rect;
+layout(location = 1) uniform float u_t;
+layout(location = 2) uniform float u_motion;
+out vec4 o;
+void main() {
+    vec2 f = (gl_FragCoord.xy - u_rect.xy) / u_rect.zw;
+    vec2 uv = vec2(f.x, 1.0 - f.y);
+    vec3 a0 = textureLod(tprev, uv, 0.0).rgb, b0 = textureLod(tcur, uv, 0.0).rgb;
+    // a flash (the whole picture changes brightness) is shown at once, not after half a picture's wait
+    vec3 ma = textureLod(tprev, vec2(0.5), 20.0).rgb, mb = textureLod(tcur, vec2(0.5), 20.0).rgb;
+    float jump = length(ma - mb);
+    vec3 plain = (u_t < 0.5 && jump < 0.03) ? a0 : b0;
+    if (u_motion < 0.5 || u_t <= 0.0) { o = vec4(u_t <= 0.0 && jump < 0.03 ? a0 : plain, 1.0); return; }
+    if (u_t >= 1.0) { o = vec4(b0, 1.0); return; }
+    vec4 v = texture(tvec, uv);
+    vec3 a = textureLod(tprev, uv + v.xy * u_t, 0.0).rgb;
+    vec3 b = textureLod(tcur, uv - v.xy * (1.0 - u_t), 0.0).rgb;
+    float conf = 1.0 - smoothstep(0.03, 0.09, v.z);
+    // the two warped pictures must agree (else it would be a double image), and the whole picture must not have
+    // changed brightness (the game's flashes): then the nearer real picture is shown
+    conf *= 1.0 - smoothstep(0.06, 0.16, length(a - b));
+    conf *= 1.0 - smoothstep(0.03, 0.07, jump);
+    o = vec4(mix(plain, mix(a, b, u_t), conf), 1.0);
+}
+)";
+
+struct Interp {
+    bool tried = false, ok = false, have_prev = false, have_cur = false, motion = false, dump_pending = false, pillar = false, hz_known = false;
+    Tex frame[2], scratch;
+    int cur = 0;
+    GLuint vec[3] = {}, me = 0, mix = 0, samp = 0;
+    Clock::time_point t_arrive, next_emit;
+    double dt = 1.0 / 60, hz = 120;
+} ip;
+
+GLuint compute_program(const char* src) {
+    GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) { char log[2048]; glGetShaderInfoLog(sh, sizeof log, nullptr, log); rt_log("video: interpolation shader: %s", log); return 0; }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, sh);
+    glLinkProgram(p);
+    glDeleteShader(sh);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    return ok ? p : 0;
+}
+
+void interp_reset() { ip.have_prev = ip.have_cur = false; ip.motion = false; }
+
+std::atomic<bool> interp_active{false};   // interpolation is running (the render loop's wait follows it)
+
+bool interp_on() {
+    if (!opt.interp) { interp_active = false; return false; }
+    // Auto: only when the picture is shown faster than the game's 60 Hz
+    if (!ip.hz_known) {
+        const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
+        ip.hz = dm && dm->refresh_rate >= 30 ? (double)dm->refresh_rate : 120;
+        ip.hz_known = true;
+    }
+    double rate = opt.vsync ? ip.hz : (opt.fps_cap > 0 ? (double)opt.fps_cap : ip.hz);
+    if (rate <= 61.0) {
+        if (interp_active.exchange(false)) { ip.have_prev = ip.have_cur = false; ip.motion = false; }
+        return false;
+    }
+    if (!ip.tried) {
+        ip.tried = true;
+        ip.me = compute_program(ME_CS);
+        ip.mix = link(FULLSCREEN_VS, MIX_FS);
+        if (ip.me && ip.mix) {
+            const int gw[3] = {20, 40, 80}, gh[3] = {15, 30, 60};
+            glCreateTextures(GL_TEXTURE_2D, 3, ip.vec);
+            for (int i = 0; i < 3; ++i) {
+                glTextureStorage2D(ip.vec[i], 1, GL_RGBA32F, gw[i], gh[i]);
+                glTextureParameteri(ip.vec[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTextureParameteri(ip.vec[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTextureParameteri(ip.vec[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTextureParameteri(ip.vec[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            ip.ok = true;
+            rt_log("video: frame interpolation (auto, above 60 fps), display %.0f Hz", ip.hz);
+        } else rt_log("video: frame interpolation needs OpenGL compute shaders: off");
+    }
+    interp_active = ip.ok;
+    return ip.ok;
+}
+
+void interp_frame_tex(Tex& t, int w, int h) {
+    if (t.name && t.w == w && t.h == h) return;
+    if (t.name) glDeleteTextures(1, &t.name);
+    int lv = 1;
+    for (int m = std::max(w, h); m > 1; m >>= 1) ++lv;
+    glCreateTextures(GL_TEXTURE_2D, 1, &t.name);
+    glTextureStorage2D(t.name, lv, GL_RGBA8, w, h);
+    glTextureParameteri(t.name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTextureParameteri(t.name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTextureParameteri(t.name, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTextureParameteri(t.name, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    t.w = w; t.h = h; t.levels = lv;
+}
+
+// a new picture from the game: keep it, find the motion from the one before
+void interp_new_frame(const Tex& shown, bool pillar, bool crop) {
+    const int cx0 = crop ? shown.w / 8 : 0, cw0 = shown.w - 2 * cx0;
+    interp_frame_tex(ip.scratch, cw0, shown.h);
+    glCopyImageSubData(shown.name, GL_TEXTURE_2D, 0, cx0, 0, 0, ip.scratch.name, GL_TEXTURE_2D, 0, 0, 0, 0, cw0, shown.h, 1);
+    glGenerateTextureMipmap(ip.scratch.name);
+    auto now = Clock::now();
+    // Cutscenes are not interpolated: movies (CPU-drawn), and any scene whose pictures come slower than 25 fps (the
+    // film-strip cutscenes update about 10 times a second). Those pictures are shown as they are.
+    static double avg_gap = 1.0 / 60;
+    bool slow = pillar || xfb_cine;
+    if (ip.have_cur) {
+        double d = std::chrono::duration<double>(now - ip.t_arrive).count();
+        avg_gap = d < 0.5 ? avg_gap * 0.7 + d * 0.3 : d;
+        slow = slow || avg_gap > 0.04 || d > 0.06;
+        // Uneven gaps (the game alternating between 60 and 30 fps): the blend's length can't be guessed, so it
+        // would freeze or jump every time. Show those pictures as they are until the last 8 gaps are even again.
+        static double gaps[8]; static int gn = 0, gi = 0;
+        gaps[gi] = d; gi = (gi + 1) & 7; gn = std::min(gn + 1, 8);
+        if (gn == 8) {
+            double lo = gaps[0], hi = gaps[0];
+            for (double g : gaps) { lo = std::min(lo, g); hi = std::max(hi, g); }
+            if (hi > lo * 1.35) slow = true;
+        }
+        ip.dt = d > 0.005 && d < 0.1 ? ip.dt * 0.8 + d * 0.2 : 1.0 / 60;
+    }
+    {
+        static const bool alog = std::getenv("WIIKIT_INTERPLOG") != nullptr;   // when the game's pictures arrive, once a second
+        if (alog && ip.have_cur) {
+            static auto sec = Clock::now();
+            static int n = 0, bad = 0; static double lo = 1e9, hi = 0, sum = 0, sq = 0;
+            double d = std::chrono::duration<double, std::milli>(now - ip.t_arrive).count();
+            ++n; sum += d; sq += d * d; lo = std::min(lo, d); hi = std::max(hi, d);
+            if (d < 12.0 || d > 22.0) ++bad;
+            if (std::chrono::duration<double>(now - sec).count() >= 1.0) {
+                double m = sum / n;
+                rt_log("pictures: %d new, gap mean %.2f ms, sd %.2f, min %.1f, max %.1f, %d outside 12-22 ms", n, m, std::sqrt(std::max(0.0, sq / n - m * m)), lo, hi, bad);
+                sec = now; n = bad = 0; lo = 1e9; hi = sum = sq = 0;
+            }
+        }
+    }
+    ip.t_arrive = now;
+    ip.pillar = pillar;
+    const int cx = crop ? shown.w / 8 : 0, cw = shown.w - 2 * cx;
+    bool same = ip.have_cur && ip.frame[ip.cur].w == cw && ip.frame[ip.cur].h == shown.h;
+    int prev = ip.cur;
+    ip.cur ^= 1;
+    std::swap(ip.scratch, ip.frame[ip.cur]);                      // the picture copied above becomes the current one
+    (void)cx;
+    ip.have_prev = same && !slow;
+    ip.have_cur = true;
+    ip.motion = false;
+    if (!same || slow) return;
+    (void)prev;
+    const int dw[3] = {160, 320, 640}, dh[3] = {120, 240, 480}, rng[3] = {8, 3, 2};
+    glUseProgram(ip.me);
+    glBindSampler(0, 0); glBindSampler(1, 0); glBindSampler(2, 0);
+    glBindTextureUnit(0, ip.frame[prev].name);
+    glBindTextureUnit(1, ip.frame[ip.cur].name);
+    for (int l = 0; l < 3; ++l) {
+        glBindTextureUnit(2, ip.vec[l > 0 ? l - 1 : 0]);
+        glBindImageTexture(0, ip.vec[l], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+        int gx = dw[l] / 8, gy = dh[l] / 8;
+        glProgramUniform4i(ip.me, 0, dw[l], dh[l], gx, gy);
+        glProgramUniform4i(ip.me, 1, rng[l], l > 0 ? 1 : 0, 0, 0);
+        glProgramUniform1f(ip.me, 2, std::log2((float)cw / dw[l]) < 0 ? 0.f : std::log2((float)cw / dw[l]));
+        glDispatchCompute((gx + 7) / 8, (gy + 7) / 8, 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    }
+    ip.motion = true;
+}
+
+void interp_emit() {
+    int ww = 0, wh = 0;
+    SDL_GetWindowSizeInPixels(win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return;
+    double t = ip.have_cur ? std::clamp(std::chrono::duration<double>(Clock::now() - ip.t_arrive).count() / ip.dt, 0.0, 1.0) : 1.0;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(1, 1, 1, 1);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (ip.have_cur) {
+        Rect r = picture_rect((float)ww, (float)wh, ip.pillar);
+        glViewport((int)std::lround(r.x), (int)std::lround(r.y), (int)std::lround(r.w), (int)std::lround(r.h));
+        glUseProgram(ip.mix);
+        glBindSampler(0, 0); glBindSampler(1, 0); glBindSampler(2, 0);
+        glBindTextureUnit(0, ip.frame[ip.have_prev ? ip.cur ^ 1 : ip.cur].name);
+        glBindTextureUnit(1, ip.frame[ip.cur].name);
+        glBindTextureUnit(2, ip.vec[2]);
+        glProgramUniform4f(ip.mix, 0, (float)std::lround(r.x), (float)std::lround(r.y), (float)std::lround(r.w), (float)std::lround(r.h));
+        glProgramUniform1f(ip.mix, 1, ip.have_prev ? (float)t : 1.f);
+        glProgramUniform1f(ip.mix, 2, ip.motion ? 1.f : 0.f);
+        glBindVertexArray(empty_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(vao);
+    }
+    ov_draw(ww, wh);
+    if (opt.dump_dir && ip.dump_pending && t >= 0.5) {
+        ip.dump_pending = false;
+        std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());
+        glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        for (int y = 0; y < wh; ++y)
+            std::memcpy(&flip[(size_t)y * ww * 4], &px[(size_t)(wh - 1 - y) * ww * 4], (size_t)ww * 4);
+        char name[64];
+        std::snprintf(name, sizeof name, "/frame_%06llu.png", (unsigned long long)cnt.presents);
+        write_png(std::string(opt.dump_dir) + name, ww, wh, flip.data());
+    }
+    ++g_shown;
+    SDL_GL_SwapWindow(win);
+    static const bool ilog = std::getenv("WIIKIT_INTERPLOG") != nullptr;   // pacing of the shown pictures, once a second
+    if (ilog) {
+        static auto last = Clock::now(), sec = Clock::now();
+        static int n = 0, late = 0; static double worst = 0, sum = 0;
+        auto now = Clock::now();
+        double g = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now; ++n; sum += g; worst = std::max(worst, g);
+        double want = 1000.0 / (opt.vsync ? ip.hz : (opt.fps_cap > 0 ? (double)opt.fps_cap : ip.hz));
+        if (g > want * 1.6) ++late;
+        if (std::chrono::duration<double>(now - sec).count() >= 1.0) {
+            rt_log("interp: %d shown, mean gap %.2f ms (want %.2f), worst %.1f ms, %d late", n, sum / n, want, worst, late);
+            sec = now; n = late = 0; sum = worst = 0;
+        }
+    }
+}
+
+// called by the renderer's loop: shows the next in-between picture when it is due
+bool interp_pump() {
+    if (!interp_active || !ip.ok || !ip.have_cur) return false;
+    {   // paced here whatever the swap does: with vsync the swap waits for the monitor anyway, this only
+        // catches a driver that does not wait (the counter would read thousands)
+        auto now = Clock::now();
+        double hz = opt.vsync ? ip.hz * 1.02 : (opt.fps_cap > 0 ? (double)opt.fps_cap : ip.hz);
+        auto step = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
+        if (now < ip.next_emit) return false;
+        ip.next_emit = std::max(ip.next_emit + step, now - step);
+    }
+    interp_emit();
+    return true;
+}
+
+// --dump: every N presents, from the present in WIIKIT_DUMPFROM (to catch one scene)
+bool dump_due() {
+    static const uint64_t from = std::getenv("WIIKIT_DUMPFROM") ? (uint64_t)std::atoll(std::getenv("WIIKIT_DUMPFROM")) : 0;
+    return cnt.presents >= from && cnt.presents % (uint64_t)opt.dump_every == 0;
+}
 
 void present() {
     ++cnt.presents;
-    if (opt.fps_cap > 0) {   // a cap below what the game makes: the in-between frames are not shown (the game keeps its speed)
+    const bool interp = interp_on();
+    if (opt.fps_cap > 0 && !interp) {   // a cap below what the game makes: the in-between frames are not shown (the game keeps its speed)
         static auto last = Clock::now() - std::chrono::seconds(1);
         auto now = Clock::now();
         double dt = std::chrono::duration<double>(now - last).count();
         if (dt < 0.92 / opt.fps_cap) return;
         last = now;
     }
+    if (!interp) ++g_shown;
     int ww = 0, wh = 0;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1553,22 +1999,54 @@ void present() {
     // No EFB copy to the XFB VI shows for a while: the CPU draws it (a movie
     // decoder writes YCbCr into it): show the guest's memory
     const Tex* shown = it != xfbs.end() ? &it->second : nullptr;
+    // an XFB the CPU drew (a movie decoder): its guest memory changed since the GPU last copied to it (the GPU's
+    // copies stay on the GPU, so a game that only waits, loading or holding a frame, keeps the GPU picture and never
+    // shows a stale movie frame from that memory)
     bool cpu_drawn = xa >= 0x1000 && xa < 0x01800000 &&
-                     (!xfb_copied_at.count(xa) || cnt.presents - xfb_copied_at[xa] > 8);
+                     (!xfb_mem_sum.count(xa) || xfb_mem_hash(xa) != xfb_mem_sum[xa]);
     if (cpu_drawn) {   // memory the game never wrote is all zero, which YCbCr decodes to green: show black
         size_t nbytes = (size_t)(xfb_stride.load() / 2) * std::clamp<uint32_t>(vi_lines.load(), 240, 576) * 2;
         const uint64_t* q = (const uint64_t*)(g_mem + virt(xa));
-        bool any = false;
-        for (size_t i = 0; i < nbytes / 8 && !any; ++i) any = q[i] != 0;
-        if (!any) cpu_drawn = false;
+        // (a buffer with only a few stray words, like the last line the European disc leaves in one at start-up, is
+        // not a picture either: the GPU's last picture stays, as with a buffer that is all zero)
+        size_t nz = 0;
+        for (size_t i = 0; i < nbytes / 8; ++i) nz += q[i] != 0;
+        if (nz * 32 < nbytes / 8) cpu_drawn = false;
     }
-    if (cpu_drawn) {
+    {
+        static const bool prlog = std::getenv("WIIKIT_PRLOG") != nullptr;
+        if (prlog) {
+            size_t nb = (size_t)(xfb_stride.load() / 2) * std::clamp<uint32_t>(vi_lines.load(), 240, 576) * 2, nz = 0, first = 0, last = 0;
+            const uint32_t* q = xa >= 0x1000 && xa + nb <= 0x01800000 ? (const uint32_t*)(g_mem + virt(xa)) : nullptr;
+            for (size_t i = 0; q && i < nb / 4; ++i) if (q[i]) { if (!nz) first = i; last = i; ++nz; }
+            std::fprintf(stderr, "present %llu xa %08x cpu %d known %d hash %016llx stride %u lines %u nonzero %zu rows %zu-%zu\n", (unsigned long long)cnt.presents, xa,
+                         (int)cpu_drawn, (int)xfb_mem_sum.count(xa), (unsigned long long)xfb_mem_hash(xa), xfb_stride.load(), vi_lines.load(),
+                         nz, nz ? first * 4 / std::max<uint32_t>(xfb_stride.load(), 1) : 0, nz ? last * 4 / std::max<uint32_t>(xfb_stride.load(), 1) : 0);
+        }
+    }
+    // a new picture, or the one shown last time again (a 30 fps movie or scene is shown for two retraces): the
+    // converted movie frame is kept, and interpolation keeps going between the two real pictures instead of
+    // restarting on the repeat (that made motion move for one retrace and stop for the next)
+    static uint64_t l_serial = ~0ull, l_hash = 0;
+    static uint32_t l_xa = 0;
+    static bool l_cpu = false;
+    const uint64_t h_now = cpu_drawn ? xfb_mem_hash(xa) : 0;
+    const bool fresh = cpu_drawn != l_cpu || (cpu_drawn ? (h_now != l_hash || xa != l_xa) : (xfb_serial != l_serial || xa != l_xa));
+    l_cpu = cpu_drawn; l_hash = h_now; l_serial = xfb_serial; l_xa = xa;
+    if (cpu_drawn && fresh) {
         int w = (int)(xfb_stride.load() / 2), h = (int)std::clamp<uint32_t>(vi_lines.load(), 240, 576);
         static std::vector<uint8_t> rgba;
         rgba.resize((size_t)w * h * 4);
         const uint8_t* src = g_mem + virt(xa);
         auto clamp8 = [](float v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); };
         for (int i = 0; i < w * h / 2; ++i) {
+            // a word the game never wrote (all zero) would decode to green, and the last line holds stray data on
+            // some discs (the European one at start-up): both are shown black
+            if ((src[4 * i] | src[4 * i + 1] | src[4 * i + 2] | src[4 * i + 3]) == 0 || i >= (h - 1) * w / 2) {
+                uint8_t* o = &rgba[(size_t)i * 8];
+                std::memset(o, 0, 8); o[3] = o[7] = 255;
+                continue;
+            }
             float y0 = src[4 * i] - 16.f, u = src[4 * i + 1] - 128.f, y1 = src[4 * i + 2] - 16.f, v = src[4 * i + 3] - 128.f;
             float rr = 1.596f * v, gg = -0.392f * u - 0.813f * v, bb = 2.017f * u;
             uint8_t* o = &rgba[(size_t)i * 8];
@@ -1577,19 +2055,27 @@ void present() {
         }
         ensure_tex(cpu_xfb, w, h, 1);
         glTextureSubImage2D(cpu_xfb.name, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-        shown = &cpu_xfb;
+    }
+    if (cpu_drawn) shown = &cpu_xfb;
+    if (interp) {   // the picture is kept; the renderer's loop shows the in-between ones
+        if (shown && (fresh || !ip.have_cur)) { interp_new_frame(*shown, cpu_drawn || !shown->wide, !cpu_drawn && !shown->wide); ip.dump_pending = opt.dump_dir && dump_due(); }
+        achieve_frame();
+        return;
     }
     if (shown && ww > 0 && wh > 0) {
         const Tex& t = *shown;
-        Rect r = picture_rect((float)ww, (float)wh);
+        const bool crop = !cpu_drawn && !t.wide;                 // a 4:3 picture: the middle 3/4 of the EFB, pillarboxed
+        Rect r = picture_rect((float)ww, (float)wh, cpu_drawn || crop);
+        int sx0 = crop ? t.w / 8 : 0, sx1 = crop ? t.w - t.w / 8 : t.w;
         int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
         int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
         glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
-        glBlitNamedFramebuffer(copy_fbo, 0, 0, 0, t.w, t.h, dx, dy + dh, dx + dw, dy,   // top row first
+        glBlitNamedFramebuffer(copy_fbo, 0, sx0, 0, sx1, t.h, dx, dy + dh, dx + dw, dy,   // top row first
                                GL_COLOR_BUFFER_BIT, GL_LINEAR);
     }
+    achieve_frame();
     ov_draw(ww, wh);
-    if (opt.dump_dir && cnt.presents % (uint64_t)opt.dump_every == 0 && ww > 0 && wh > 0) {
+    if (opt.dump_dir && dump_due() && ww > 0 && wh > 0) {
         std::vector<uint8_t> px((size_t)ww * wh * 4), flip(px.size());   // the window, as shown
         glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         for (int y = 0; y < wh; ++y)
@@ -1828,13 +2314,19 @@ void video_run(const char* title) {
         float aspect = opt.widescreen ? 16.0f / 9 : 4.0f / 3;
         float sh = std::min((float)wh, (float)ww / aspect);
         S = std::clamp((int)std::ceil(sh / 480 - 0.01f), 1, 4);
+        // an integrated Intel GPU (HD/UHD/Iris/Xe, Arc 130T-140V; not the discrete Arc A/B cards) shares memory with
+        // the CPU: 3x or 4x is too much for it, so Auto stops at 2x (the F1 menu or the ini can still ask for more)
+        std::string gpu = (const char*)glGetString(GL_RENDERER);
+        bool intel = gpu.find("Intel") != std::string::npos;
+        bool discrete = gpu.find("Arc(TM) A") != std::string::npos || gpu.find("Arc(TM) B") != std::string::npos;
+        if (intel && !discrete && S > 2) { S = 2; rt_log("video: integrated Intel graphics: Auto resolution limited to 2x"); }
     }
     rt_log("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
     setup();
     warm_start();
 
     auto t0 = Clock::now(), t_title = t0;
-    uint64_t frames_then = 0, presents_then = 0;
+    uint64_t frames_then = 0, presents_then = 0, shown_then = 0;
     uint32_t seen = retraces.load();
     std::string base_title = title;
     for (;;) {
@@ -1855,12 +2347,16 @@ void video_run(const char* title) {
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F12 && !e.key.repeat)
                 gx_trace_next_frame();
         }
+        ov_poll();
         if (ov_quit) quit = true;
         auto now = Clock::now();
         if (opt.quit_after > 0 && std::chrono::duration<double>(now - t0).count() > opt.quit_after) quit = true;
-        if (quit) {
-            rt_log("video: %llu frames, %llu presents, %llu draws, %llu programs (%llu linked, %llu from the shader cache)",
-                   (unsigned long long)cnt.frames, (unsigned long long)cnt.presents,
+        // closing: a state still being written is finished first
+        static Clock::time_point closing{};
+        if (quit && closing == Clock::time_point{}) closing = now;
+        if (closing != Clock::time_point{} && (!savestate_busy() || now - closing > std::chrono::seconds(3))) {
+            rt_log("video: %llu frames, %llu presents, %llu shown, %llu draws, %llu programs (%llu linked, %llu from the shader cache)",
+                   (unsigned long long)cnt.frames, (unsigned long long)cnt.presents, (unsigned long long)g_shown.load(),
                    (unsigned long long)cnt.draws, (unsigned long long)cnt.programs,
                    (unsigned long long)cnt.linked, (unsigned long long)cnt.cached);
             gx_report();
@@ -1883,7 +2379,7 @@ void video_run(const char* title) {
             char buf[256];
             // the rate the picture changes at: presents, not GX frames (a movie is written into the XFB by the CPU and
             // makes no GX frames, which the counter used to show as 0 fps)
-            ov_fps = (double)(cnt.presents - presents_then) / s;
+            ov_fps = (double)(g_shown.load() - shown_then) / s;
             std::snprintf(buf, sizeof buf, "%s  |  %.1f fps", base_title.c_str(), ov_fps);
             SDL_SetWindowTitle(win, buf);
             if (g_vperf_on && cnt.frames > frames_then) {
@@ -1896,6 +2392,7 @@ void video_run(const char* title) {
             }
             frames_then = cnt.frames;
             presents_then = cnt.presents;
+            shown_then = g_shown.load();
             t_title = now;
         }
         warm_poll();
@@ -1930,6 +2427,7 @@ void video_run(const char* title) {
             if (g_vperf_on) g_vperf.present += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - tp).count();
             busy = true;
         }
-        if (!busy) SDL_WaitSemaphoreTimeout(wake, 5);
+        if (interp_pump()) busy = true;
+        if (!busy) SDL_WaitSemaphoreTimeout(wake, interp_active ? 1 : 5);
     }
 }

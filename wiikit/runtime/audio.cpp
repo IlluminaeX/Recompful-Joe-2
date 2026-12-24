@@ -32,7 +32,8 @@ double smoothed = 0;                                 // queued seconds, low-pass
 bool playing = false;
 uint64_t underruns = 0;
 uint32_t stream_rate = 0;
-uint64_t dropped = 0;
+uint64_t dropped = 0, restarts = 0;
+uint32_t drop_run = 0;                               // blocks dropped in a row
 FILE* dump = nullptr;
 uint32_t dump_rate = 0, dump_bytes = 0;
 
@@ -68,6 +69,12 @@ void audio_init(bool enabled) {
     if (!stream) { rt_log("audio: no device: %s", SDL_GetError()); return; }
     stream_rate = 32000;                             // paused until kTarget is queued
     rt_log("audio: %s", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
+    {   // what the device really runs at (a report log with endless drops had no way to tell)
+        SDL_AudioSpec dspec = {};
+        int frames = 0;
+        if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &dspec, &frames))
+            rt_log("audio: device %d Hz, %d channels, %d frames per buffer", dspec.freq, dspec.channels, frames);
+    }
 }
 
 void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
@@ -102,9 +109,20 @@ void audio_play(const uint8_t* be_rl, uint32_t frames, uint32_t rate) {
         if (++underruns % 20 == 1) rt_log("audio: %llu underruns", (unsigned long long)underruns);
     }
     if (queued > (int)(kMaxQueue * rate * 4)) {
-        if (++dropped % 100 == 1) rt_log("audio: %llu blocks dropped (the device is behind)", (unsigned long long)dropped);
+        ++drop_run;
+        if (++dropped % 100 == 1)
+            rt_log("audio: %llu blocks dropped (the device is behind; %.0f ms queued, %u Hz, playing %d)", (unsigned long long)dropped,
+                   queued * 1000.0 / (rate * 4.0), rate, (int)playing);
+        if (drop_run >= 40) {   // the device has taken nothing for about 200 ms: start over with a fresh cushion, one
+            SDL_ClearAudioStream(stream);   // gap instead of a queue that sits full and drops sound for good
+            SDL_PauseAudioStreamDevice(stream);
+            playing = false;
+            drop_run = 0;
+            if (++restarts % 10 == 1) rt_log("audio: the device stalled, restarting the stream (%llu times)", (unsigned long long)restarts);
+        }
         return;
     }
+    drop_run = 0;
     SDL_PutAudioStreamData(stream, lr.data(), (int)(lr.size() * 2));
     double q = (double)queued / (rate * 4.0);
     if (!playing) {

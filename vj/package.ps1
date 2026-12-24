@@ -34,8 +34,15 @@ Copy-Item "$P\wiikit\recomp\*.py" "$D\wiikit\recomp"
 Copy-Item "$P\wiikit\runtime\ppc.h", "$P\wiikit\runtime\hooks.txt" "$D\wiikit\runtime"
 Copy-Item "$P\wiikit\LICENSE" "$D\wiikit"
 
+# licences of the libraries built into the exe (Recomp Achievements)
+$ra = "$P\wiikit\third_party\rl-achievements"
+New-Item -ItemType Directory "$D\licenses" -Force | Out-Null
+Copy-Item "$ra\LICENSE" "$D\licenses\rl-achievements.txt"
+Copy-Item "$ra\sdk\third_party\rcheevos\LICENSE" "$D\licenses\rcheevos.txt"
+Copy-Item "$ra\sdk\third_party\cjson\LICENSE" "$D\licenses\cJSON.txt"
+
 # our scripts and data
-foreach ($f in 'setup.py', 'build_module.py', 'module.cpp', 'sigmatch.py', 'names.py', 'names-manual.tsv', 'vj-hooks.txt') { Copy-Item "$P\vj\$f" "$D\vj" }
+foreach ($f in 'setup.py', 'build_module.py', 'module.cpp', 'sigmatch.py', 'names.py', 'names-manual.tsv', 'names-manual-eu.tsv', 'vj-hooks.txt') { Copy-Item "$P\vj\$f" "$D\vj" }
 Copy-Item "$P\vj\buttons" "$D\buttons" -Recurse   # CC0 controller glyphs for the button prompts
 New-Item -ItemType Directory "$D\tools\dolphin-sys" -Force | Out-Null
 Copy-Item "$P\tools\dolphin-sys\*" "$D\tools\dolphin-sys" -Recurse

@@ -1,7 +1,6 @@
-// ---- the port's overlay: F1 settings menu, F2 frame rate (included by video.cpp) -------------------
+// ---- the port's overlay: F1 menu, F2 frame rate (included by video.cpp) -------------------
 // Drawn over the finished picture in present(): text is rendered into a panel (overlay_text.cpp) that
 // is uploaded as a texture when it changes. While the menu is open the game gets no input.
-const char* const kOvPadHelp = "Press the button to use";
 struct OvAct { const char* id; const char* name; uint32_t bits; const char* kb[2]; };
 const OvAct ov_acts[] = {
     {"jump", "Jump", CL_A, {"A", nullptr}},
@@ -15,10 +14,14 @@ const OvAct ov_acts[] = {
 };
 constexpr int kOvActs = (int)(sizeof ov_acts / sizeof ov_acts[0]);
 
-enum OvPage { OV_MAIN, OV_PAD, OV_KEYS };
+enum OvPage { OV_MAIN, OV_VIDEO, OV_CONTROLS, OV_PAD, OV_KEYS };
 int ov_page = OV_MAIN, ov_sel = 0;
+int ov_from[5] = {};                // the row each page was opened from, to go back to it
+bool ov_by_pad = false;             // the menu was last driven by a gamepad: its hints are shown
+int ov_pad_down = -1;               // capturing: the button held, taken when it is let go
 int ov_capture = -1;                 // an action waiting for the button or key that is to press it
 bool ov_info = false, ov_dirty = true;
+int state_slot = 0;                 // the savestate slot the menu and F5/F8 use
 double ov_fps = 0;
 std::string ov_scale_text;           // resolution as saved (applies at the next start)
 GLuint ov_prog = 0, ov_tex = 0;
@@ -75,7 +78,7 @@ void ov_load_binds() {
     std::string r = ini_get("rumble", "1");
     rumble_enabled = r != "0";
     ov_scale_text = ini_get("scale", "auto");
-    if (const char* t = std::getenv("WIIKIT_OVERLAY")) { ov_info = std::strchr(t, 'i') != nullptr; ov_open = std::strchr(t, 'm') != nullptr; }   // testing
+    if (const char* t = std::getenv("WIIKIT_OVERLAY")) { ov_info = std::strchr(t, 'i') != nullptr; ov_open = std::strchr(t, 'm') != nullptr; for (; *t; ++t) if (*t >= '0' && *t <= '4') ov_page = *t - '0'; }   // testing
 }
 
 // rewrites one line of keys.txt's [Classic Controller] section (the action's key list becomes one key)
@@ -105,8 +108,22 @@ void keys_rebind(const char* name, const std::string& key) {
     for (auto& l : lines) out << l << "\r\n";
 }
 
-struct OvItem { std::string label; std::string value; std::function<void(int)> change; bool header = false; };
+struct OvItem {
+    std::string label, value;
+    std::function<void(int)> change;
+    bool arrows = false;    // left/right change the value
+    bool sub = false;       // opens a page
+    bool gap = false;       // a divider above
+};
 std::vector<OvItem> ov_items;
+
+void ov_go(int page) { ov_from[page] = ov_sel; ov_page = page; ov_sel = 0; }
+void ov_back() {
+    if (ov_page == OV_MAIN) { ov_open = false; return; }
+    const int was = ov_page;
+    ov_page = was == OV_PAD || was == OV_KEYS ? OV_CONTROLS : OV_MAIN;
+    ov_sel = ov_from[was];
+}
 
 const char* const kModes[] = {"auto", "xbox", "playstation", "switch", "original"};
 const char* const kModeNames[] = {"Auto (last used)", "Xbox", "PlayStation", "Switch", "Original (GameCube)"};
@@ -118,76 +135,108 @@ int cycle(int i, int n, int d) { return ((i + d) % n + n) % n; }
 
 void ov_build() {
     ov_items.clear();
-    auto add = [&](std::string l, std::string v, std::function<void(int)> c) { ov_items.push_back({std::move(l), std::move(v), std::move(c), false}); };
+    bool gap = false;
+    auto add = [&](std::string l, std::string v, std::function<void(int)> c) {
+        OvItem it;
+        it.label = std::move(l); it.value = std::move(v); it.change = std::move(c); it.gap = gap;
+        gap = false;
+        ov_items.push_back(std::move(it));
+    };
+    auto pick = [&](std::string l, std::string v, std::function<void(int)> c) { add(std::move(l), std::move(v), std::move(c)); ov_items.back().arrows = true; };
+    auto page = [&](std::string l, int p) { add(std::move(l), "", [p](int d) { if (!d) ov_go(p); }); ov_items.back().sub = true; };
     if (ov_page == OV_MAIN) {
         add("Resume", "", [](int) { ov_open = false; });
-        add("Fullscreen", (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) ? "On" : "Off", [](int) {
+        if (savestate_available()) {
+            gap = true;
+            add("Save state", ov_by_pad ? "" : "F5", [](int d) { if (!d) { savestate_request(state_slot, false); ov_open = false; } });
+            add("Load state", ov_by_pad ? "" : "F8", [](int d) { if (!d) { savestate_request(state_slot, true); ov_open = false; } });
+            pick("Slot", std::to_string(state_slot + 1) + "  \u00B7  " + savestate_slot_info(state_slot), [](int d) {
+                state_slot = cycle(state_slot, kStateSlots, d ? d : 1);
+            });
+        }
+        gap = true;
+        page("Video", OV_VIDEO);
+        page("Controls", OV_CONTROLS);
+        gap = true;
+        add("Quit game", "", [](int d) { if (!d) { ov_quit = true; ov_open = false; } });
+    } else if (ov_page == OV_VIDEO) {
+        pick("Fullscreen", (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) ? "On" : "Off", [](int) {
             bool fs = !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN);
             SDL_SetWindowFullscreen(win, fs);
             ini_set("fullscreen", fs ? "1" : "0");
         });
-        add("VSync", opt.vsync ? "On" : "Off", [](int) {
-            opt.vsync = !opt.vsync;
-            SDL_GL_SetSwapInterval(opt.vsync ? 1 : 0);
-            ini_set("vsync", opt.vsync ? "1" : "0");
+        pick("Aspect ratio", opt.widescreen ? "16:9" : "4:3", [](int) {
+            opt.widescreen = !opt.widescreen;
+            ini_set("aspect", opt.widescreen ? "16:9" : "4:3");
         });
-        add("Frame limit", opt.fps_cap ? std::to_string(opt.fps_cap) + " fps" : "Off", [](int d) {
-            int i = cycle(idx_of(kCaps, opt.fps_cap), 6, d ? d : 1);
-            opt.fps_cap = kCaps[i];
-            ini_set("fps_cap", opt.fps_cap ? std::to_string(opt.fps_cap) : "off");
-        });
-        add("Anisotropic filtering", opt.aniso > 1 ? std::to_string(opt.aniso) + "x" : "Off", [](int d) {
-            int i = cycle(idx_of(kAniso, opt.aniso), 5, d ? d : 1);
-            opt.aniso = kAniso[i];
-            for (bool& b : sampler_set) b = false;
-            ini_set("aniso", std::to_string(opt.aniso));
-        });
-        add("Resolution (next start)", ov_scale_text == "auto" ? "Auto" : ov_scale_text + "x", [](int d) {
+        pick("Resolution (next start)", ov_scale_text == "auto" ? "Auto" : ov_scale_text + "x", [](int d) {
             const char* v[] = {"auto", "1", "2", "3", "4"};
             int i = 0;
             for (int k = 0; k < 5; ++k) if (ov_scale_text == v[k]) i = k;
             ov_scale_text = v[cycle(i, 5, d ? d : 1)];
             ini_set("scale", ov_scale_text);
         });
-        {
-            int mi = 0;
-            for (int k = 0; k < 5; ++k) if (opt.button_icons == kModes[k]) mi = k;
-            add("Button prompts", kModeNames[mi], [](int d) {
-                int i = 0;
-                for (int k = 0; k < 5; ++k) if (opt.button_icons == kModes[k]) i = k;
-                opt.button_icons = kModes[cycle(i, 5, d ? d : 1)];
-                glyphs_init(opt.button_icons, face_by_label);
-                glyphs_refresh();
-                ini_set("button_icons", opt.button_icons);
-            });
-        }
-        add("Face buttons", face_by_label ? "By label (Cross = jump)" : "By position", [](int) {
+        pick("Anisotropic filtering", opt.aniso > 1 ? std::to_string(opt.aniso) + "x" : "Off", [](int d) {
+            int i = cycle(idx_of(kAniso, opt.aniso), 5, d ? d : 1);
+            opt.aniso = kAniso[i];
+            for (bool& b : sampler_set) b = false;
+            ini_set("aniso", std::to_string(opt.aniso));
+        });
+        gap = true;
+        pick("VSync", opt.vsync ? "On" : "Off", [](int) {
+            opt.vsync = !opt.vsync;
+            SDL_GL_SetSwapInterval(opt.vsync ? 1 : 0);
+            ini_set("vsync", opt.vsync ? "1" : "0");
+        });
+        pick("Frame limit", opt.fps_cap ? std::to_string(opt.fps_cap) + " fps" : "Off", [](int d) {
+            int i = cycle(idx_of(kCaps, opt.fps_cap), 6, d ? d : 1);
+            opt.fps_cap = kCaps[i];
+            ini_set("fps_cap", opt.fps_cap ? std::to_string(opt.fps_cap) : "off");
+        });
+        pick("Frame interpolation", opt.interp ? "Auto" : "Off", [](int) {
+            opt.interp = !opt.interp;
+            interp_reset();
+            ini_set("interpolation", opt.interp ? "auto" : "0");
+        });
+        gap = true;
+        add("Back", "", [](int d) { if (!d) ov_back(); });
+    } else if (ov_page == OV_CONTROLS) {
+        int mi = 0;
+        for (int k = 0; k < 5; ++k) if (opt.button_icons == kModes[k]) mi = k;
+        pick("Button prompts", kModeNames[mi], [](int d) {
+            int i = 0;
+            for (int k = 0; k < 5; ++k) if (opt.button_icons == kModes[k]) i = k;
+            opt.button_icons = kModes[cycle(i, 5, d ? d : 1)];
+            glyphs_init(opt.button_icons, face_by_label);
+            glyphs_refresh();
+            ini_set("button_icons", opt.button_icons);
+        });
+        pick("Face buttons", face_by_label ? "By label (Cross = jump)" : "By position", [](int) {
             face_by_label = !face_by_label;
             glyphs_init(opt.button_icons, face_by_label);
             glyphs_refresh();
             ini_set("face", face_by_label ? "label" : "position");
         });
-        add("Vibration", rumble_enabled ? "On" : "Off", [](int) {
+        pick("Vibration", rumble_enabled ? "On" : "Off", [](int) {
             rumble_enabled = !rumble_enabled;
             ini_set("rumble", rumble_enabled ? "1" : "0");
         });
-        add("Gamepad buttons...", "", [](int) { ov_page = OV_PAD; ov_sel = 0; });
-        add("Keyboard keys...", "", [](int) { ov_page = OV_KEYS; ov_sel = 0; });
-        add("Quit game", "", [](int) { ov_quit = true; });
+        gap = true;
+        page("Gamepad buttons", OV_PAD);
+        page("Keyboard keys", OV_KEYS);
+        gap = true;
+        add("Back", "", [](int d) { if (!d) ov_back(); });
     } else {
         const bool pad_page = ov_page == OV_PAD;
-        add("Back", "", [](int) { ov_page = OV_MAIN; ov_sel = 0; });
         for (int i = 0; i < kOvActs; ++i) {
             std::string v;
             if (ov_capture == i) v = pad_page ? "press a button..." : "press a key...";
-            else if (pad_page) {
-                v = pad_bind[i] >= 0 ? SDL_GetGamepadStringForButton((SDL_GamepadButton)pad_bind[i]) : "default";
-            } else {
-                v = "";
-            }
-            add(ov_acts[i].name, v, [i](int) { ov_capture = i; });
+            else if (pad_page) v = pad_bind[i] >= 0 ? SDL_GetGamepadStringForButton((SDL_GamepadButton)pad_bind[i]) : "default";
+            add(ov_acts[i].name, v, [i](int d) { if (!d) ov_capture = i; });
         }
-        add(pad_page ? "Reset gamepad buttons" : "Reset keyboard keys", "", [pad_page](int) {
+        gap = true;
+        add(pad_page ? "Reset gamepad buttons" : "Reset keyboard keys", "", [pad_page](int d) {
+            if (d) return;
             if (pad_page) {
                 for (int i = 0; i < kOvActs; ++i) { pad_bind[i] = -1; ini_set(std::string("pad_") + ov_acts[i].id, ""); }
             } else {
@@ -196,6 +245,7 @@ void ov_build() {
                 load_keys(path);
             }
         });
+        add("Back", "", [](int d) { if (!d) ov_back(); });
     }
     ov_sel = std::clamp(ov_sel, 0, (int)ov_items.size() - 1);
 }
@@ -207,26 +257,84 @@ void ov_bind_pad(int act, int button) {
     ini_set(std::string("pad_") + ov_acts[act].id, SDL_GetGamepadStringForButton((SDL_GamepadButton)button));
 }
 
+void ov_toggle() {
+    ov_open = !ov_open; ov_page = OV_MAIN; ov_sel = 0; ov_capture = -1; ov_dirty = true;
+}
+
+void ov_move(int nav, int dir) {
+    if (nav) ov_sel = cycle(ov_sel, (int)ov_items.size(), nav);
+    else if (dir && ov_sel < (int)ov_items.size() && ov_items[ov_sel].arrows) ov_items[ov_sel].change(dir);
+    ov_dirty = true;
+}
+
+// The d-pad and the left stick, held down: one step, then repeats.
+void ov_poll() {
+    static int was = 0;
+    static uint64_t next = 0;
+    int now = 0;          // 1 up, 2 down, 3 left, 4 right
+    if (ov_open && ov_capture < 0)
+        for (SDL_Gamepad* g : chan_pad) {
+            if (!g || now) continue;
+            const int x = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
+            const bool upright = std::abs(y) >= std::abs(x);
+            if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_UP) || (upright && y < -18000)) now = 1;
+            else if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || (upright && y > 18000)) now = 2;
+            else if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || (!upright && x < -18000)) now = 3;
+            else if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || (!upright && x > 18000)) now = 4;
+        }
+    const uint64_t t = SDL_GetTicks();
+    if (now && (now != was || t >= next)) {
+        next = t + (now != was ? 400 : 130);
+        ov_by_pad = true;
+        ov_move(now == 1 ? -1 : now == 2 ? 1 : 0, now == 3 ? -1 : now == 4 ? 1 : 0);
+    }
+    was = now;
+}
+
 // returns true when the event was the overlay's
 bool ov_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
         if (e.key.scancode == SDL_SCANCODE_F2) { ov_info = !ov_info; return true; }
-        if (e.key.scancode == SDL_SCANCODE_F1) { ov_open = !ov_open; ov_page = OV_MAIN; ov_sel = 0; ov_capture = -1; ov_dirty = true; return true; }
+        if (e.key.scancode == SDL_SCANCODE_F5 || e.key.scancode == SDL_SCANCODE_F8) {
+            savestate_request(state_slot, e.key.scancode == SDL_SCANCODE_F8);
+            ov_open = false;
+            return true;
+        }
+        if (e.key.scancode == SDL_SCANCODE_F1) { ov_by_pad = false; ov_toggle(); return true; }
     }
-    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) {
-        ov_open = !ov_open; ov_page = OV_MAIN; ov_sel = 0; ov_capture = -1; ov_dirty = true; return true;
+    // both sticks pressed in (L3 + R3), or the Guide button, opens and closes the menu
+    static bool chord = false;
+    const bool stick = (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                       (e.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK || e.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+    if (stick && e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) chord = false;
+    if (stick && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        SDL_Gamepad* g = SDL_GetGamepadFromID(e.gbutton.which);
+        if (g && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_LEFT_STICK) && SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
+            if (!chord) {
+                chord = true;
+                ov_by_pad = true;
+                ov_pad_down = -1;
+                if (ov_capture >= 0) { ov_capture = -1; ov_dirty = true; }   // cancels a button capture
+                else ov_toggle();
+            }
+            return true;
+        }
     }
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) { ov_by_pad = true; ov_toggle(); return true; }
     if (!ov_open) return false;
     ov_dirty = true;
     int nav = 0, dir = 0;       // nav: -1 up, 1 down; dir: -1 left, 1 right; act: enter
     bool act = false, back = false;
     if (ov_capture >= 0) {
         if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE) { ov_capture = -1; return true; }
-        if (ov_page == OV_PAD && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-            ov_bind_pad(ov_capture, e.gbutton.button);
-            ov_capture = -1;
+        // a button is taken when it is let go, so that L3 + R3 can still cancel
+        if (ov_page == OV_PAD && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) { ov_pad_down = e.gbutton.button; return true; }
+        if (ov_page == OV_PAD && e.type == SDL_EVENT_GAMEPAD_BUTTON_UP && e.gbutton.button == ov_pad_down) {
+            ov_bind_pad(ov_capture, ov_pad_down);
+            ov_capture = ov_pad_down = -1;
             return true;
         }
+        if (ov_page == OV_KEYS && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) { ov_capture = -1; return true; }   // a key is wanted
         if (ov_page == OV_KEYS && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
             const char* nm = SDL_GetScancodeName(e.key.scancode);
             if (nm && *nm) {
@@ -237,9 +345,10 @@ bool ov_event(const SDL_Event& e) {
             ov_capture = -1;
             return true;
         }
-        return e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        return e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
     }
     if (e.type == SDL_EVENT_KEY_DOWN) {
+        ov_by_pad = false;
         switch (e.key.scancode) {
             case SDL_SCANCODE_UP: case SDL_SCANCODE_W: nav = -1; break;
             case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: nav = 1; break;
@@ -250,23 +359,24 @@ bool ov_event(const SDL_Event& e) {
             default: break;
         }
     } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
-        switch (e.gbutton.button) {
-            case SDL_GAMEPAD_BUTTON_DPAD_UP: nav = -1; break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: nav = 1; break;
-            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: dir = -1; break;
-            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: dir = 1; break;
-            case SDL_GAMEPAD_BUTTON_SOUTH: act = true; break;
-            case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_START: back = true; break;
-            default: break;
-        }
+        ov_by_pad = true;
+        // OK and Back are the buttons that jump and zoom: by label (A / Cross is OK) or by position
+        int b = e.gbutton.button;
+        SDL_Gamepad* g = SDL_GetGamepadFromID(e.gbutton.which);
+        const SDL_GamepadButtonLabel l = g ? SDL_GetGamepadButtonLabel(g, (SDL_GamepadButton)b) : SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+        if (face_by_label && (l == SDL_GAMEPAD_BUTTON_LABEL_A || l == SDL_GAMEPAD_BUTTON_LABEL_CROSS)) act = true;
+        else if (face_by_label && (l == SDL_GAMEPAD_BUTTON_LABEL_B || l == SDL_GAMEPAD_BUTTON_LABEL_CIRCLE)) back = true;
+        else if (!face_by_label && b == SDL_GAMEPAD_BUTTON_SOUTH) act = true;
+        else if (!face_by_label && b == SDL_GAMEPAD_BUTTON_EAST) back = true;
+        else if (b == SDL_GAMEPAD_BUTTON_START) back = true;
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL) {
         return true;
     } else {
         return e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
     }
-    if (back) { if (ov_page != OV_MAIN) { ov_page = OV_MAIN; ov_sel = 0; } else ov_open = false; }
-    else if (nav) ov_sel = cycle(ov_sel, (int)ov_items.size(), nav);
-    else if ((dir || act) && ov_sel < (int)ov_items.size() && ov_items[ov_sel].change) ov_items[ov_sel].change(dir);
+    if (back) ov_back();
+    else if (nav || dir) ov_move(nav, dir);
+    else if (act && ov_sel < (int)ov_items.size() && ov_items[ov_sel].change) ov_items[ov_sel].change(0);
     return true;
 }
 
@@ -317,25 +427,53 @@ void ov_quad(GLuint tex, int x, int y, int w, int h, int ww, int wh) {
 }
 
 void ov_draw(int ww, int wh) {
-    if (!ov_open && !ov_info) return;
-    int px = std::clamp(wh / 32, 14, 40), row = px * 3 / 2 + 4;
+    if (savestate_take_loaded()) { interp_reset(); achieve_state_loaded(); }
+    const std::string state_msg = savestate_message();
+    if (!ov_open && !ov_info && state_msg.empty()) return;
+    const int px = std::clamp(wh / 36, 13, 40), row = px * 2;
     if (ov_open) {
-        int w = std::min(ww - 20, px * 30);
+        const int w = std::min(ww - 20, px * 25);
         if (ov_dirty || ww != ov_last_ww || wh != ov_last_wh || !ov_tex) {
             ov_build();
+            static const char* const kTitles[] = {"RECOMPFUL JOE 2\tMenu", "VIDEO\tMenu", "CONTROLS\tMenu", "GAMEPAD\tControls", "KEYBOARD\tControls"};
             std::vector<OvLine> lines;
-            lines.push_back({ov_page == OV_MAIN ? "SETTINGS" : ov_page == OV_PAD ? "GAMEPAD BUTTONS" : "KEYBOARD KEYS", 1});
-            for (size_t i = 0; i < ov_items.size(); ++i)
-                lines.push_back({ov_items[i].label + (ov_items[i].value.empty() ? "" : "\t" + ov_items[i].value), (int)i == ov_sel ? 2 : 0});
-            std::string hint = ov_capture >= 0 ? "Esc: cancel" : "Up/Down choose    Left/Right/Enter change    Esc back";
+            lines.push_back({kTitles[ov_page], 1});
+            for (size_t i = 0; i < ov_items.size(); ++i) {
+                const OvItem& it = ov_items[i];
+                lines.push_back({it.label + "\t" + it.value, (int)i == ov_sel ? 2 : 0, it.arrows, it.sub, it.gap});
+            }
+            const char* hint = !ov_by_pad ? "\u2191\u2193 Choose     \u2190\u2192 Change     Enter: OK     Esc: Back"
+                                          : "D-pad / stick     A: OK     B: Back     L3+R3: Close";
+            if (ov_capture >= 0) hint = !ov_by_pad ? "Esc: cancel" : ov_page == OV_PAD ? "L3+R3: cancel" : "Any button: cancel";
             lines.push_back({hint, 3});
-            ov_panel_h = ov_render(lines, w, row, px, ov_px);
+            // a long page in a small window: smaller rows, so that all of it shows
+            int fit_row = row, fit_px = px;
+            while (fit_row > 14 && ov_height(lines, fit_row) > wh - 12) { --fit_row; fit_px = std::min(px, fit_row / 2 + 1); }
+            ov_panel_h = ov_render(lines, w, fit_row, fit_px, ov_px);
             ov_panel_w = w;
             if (ov_panel_h) ov_upload(ov_tex, ov_tex_w, ov_tex_h, ov_px, ov_panel_w, ov_panel_h);
             ov_dirty = false;
             ov_last_ww = ww; ov_last_wh = wh;
         }
-        if (ov_panel_h && ov_tex) ov_quad(ov_tex, (ww - ov_panel_w) / 2, std::max(10, (wh - ov_panel_h) / 2), ov_panel_w, ov_panel_h, ww, wh);
+        static GLuint dim = 0;   // the game behind the menu, darkened
+        static int dw = 0, dh = 0;
+        if (!dim) ov_upload(dim, dw, dh, {6, 4, 12, 150}, 1, 1);
+        ov_quad(dim, 0, 0, ww, wh, ww, wh);
+        if (ov_panel_h && ov_tex) ov_quad(ov_tex, (ww - ov_panel_w) / 2, std::max(6, (wh - ov_panel_h) / 2), ov_panel_w, ov_panel_h, ww, wh);
+    }
+    if (!state_msg.empty()) {   // what a savestate did, bottom left
+        static std::vector<uint8_t> spx;
+        static GLuint stex = 0;
+        static int stw = 0, sth = 0, sw = 0, sh = 0;
+        static std::string skey;
+        const std::string key = state_msg + "|" + std::to_string(px);
+        if (key != skey || !stex) {
+            skey = key;
+            sw = std::min(ww - 24, px * 22);
+            sh = ov_render({{state_msg, 5}}, sw, row, px, spx);
+            if (sh) ov_upload(stex, stw, sth, spx, sw, sh);
+        }
+        if (sh && stex) ov_quad(stex, 12, wh - sh - 12, sw, sh, ww, wh);
     }
     if (ov_info) {   // F2: the frame rate, nothing else
         char b[32];

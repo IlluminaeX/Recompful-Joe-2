@@ -32,7 +32,7 @@ const ZLine zlines[] = {
 const ZLine* zline_of(uint64_t k) { for (auto& z : zlines) if (z.key == k) return &z; return nullptr; }
 // the Z lines that are the cutscene skip prompt ("When you've had enough, press ..."): Start skips them. The other one is the Devil Trigger tutorial.
 bool is_skip(uint64_t) { return false; }   // Joe 2: Start works everywhere, no skip detection
-std::atomic<int64_t> skip_seen{INT64_MIN};   // when one of them was last drawn (ms)
+std::atomic<int64_t> skip_seen{-1000000};   // when one of them was last drawn (ms)
 int64_t now_ms() { return (int64_t)SDL_GetTicksNS() / 1000000; }
 
 std::string mode_ = "auto";
@@ -140,7 +140,7 @@ void apply_z(const ZLine& z, int fam, int w, int h, uint8_t* rgba) {
         std::vector<uint8_t> px(rgba, rgba + (size_t)w * h * 4);
         const Img* g = load(find_file(fam, gid));
         if (!g) { composed[tag] = {}; return; }
-        uint8_t bg[4]; std::memcpy(bg, rgba + (2 * (size_t)w + 2) * 4, 4);
+        uint8_t bg[4]; std::memcpy(bg, rgba + ((size_t)(h - 2) * w + 1) * 4, 4);   // the plain background (the top left can hold a letter)
         auto fill = [&](int x0, int x1, int y0, int y1) {
             for (int y = std::max(0, y0); y < std::min(h, y1); ++y)
                 for (int x = std::max(0, x0); x <= std::min(w - 1, x1); ++x) std::memcpy(&px[((size_t)y * w + x) * 4], bg, 4);

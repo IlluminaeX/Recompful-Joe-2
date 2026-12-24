@@ -27,6 +27,7 @@
 #include "gxtex.h"
 #include "glyphs.h"
 #include "video.h"
+#include "savestate.h"
 #include <algorithm>
 #include <mutex>
 #include <cstdio>
@@ -44,6 +45,8 @@ uint16_t pe_ctrl, pe_token;                        // PE MMIO: interrupt control
 uint32_t cp[0x100];                                // CP internal registers (VCD, VAT, arrays)
 uint32_t bp[0x100];
 uint32_t xf[0x1058];
+uint32_t tev_shadow[2][8];                         // BP 0xE0-0xE7 hold two sets: TEV colours, konsts
+uint32_t done_asked = 0, done_given = 0;           // draw-dones the renderer owes
 uint32_t bp_mask = 0xFFFFFF;
 std::vector<uint8_t> stream;                       // bytes not yet parsed
 bool desync = false;
@@ -464,12 +467,13 @@ void bp_write(uint32_t v) {
     bp[reg] = (bp[reg] & ~bp_mask) | (val & bp_mask);
     bp_mask = 0xFFFFFF;
     TRACE("BP %02X %06X\n", reg, bp[reg]);
+    if (reg >= 0xE0 && reg < 0xE8) tev_shadow[bp[reg] >> 23 & 1][reg - 0xE0] = bp[reg];
     switch (reg) {
     case 0x45:                                                        // PE_DONE: draw done
         // when the renderer gets there, as the GP would: the game waits
         // for it asleep (GXWaitDrawDone), and its other threads (the
         // disc, the sound stream) run meanwhile
-        if (video) { put<uint8_t>(VC_DRAWDONE); flush(true); return; }
+        if (video) { ++done_asked; put<uint8_t>(VC_DRAWDONE); flush(true); return; }
         pe_ctrl |= 8; ++st.done; os_raise();
         return;
     case 0x47: pe_token = (uint16_t)val; return;                      // token
@@ -740,7 +744,7 @@ void gx_init() {
 // A handler may switch guest threads, and another thread may hand the
 // record over in the meantime.
 void gx_draw_done_reached() {
-    hw_run_locked([] { pe_ctrl |= 8; ++st.done; os_raise(); });
+    hw_run_locked([] { pe_ctrl |= 8; ++st.done; ++done_given; os_raise(); });
 }
 
 // With interrupts off the hand-over does not wait: none could be taken
@@ -873,6 +877,40 @@ uint32_t gx_irq() {
     if ((cp_reg16[1] & 0x04) && cp_overflow()) c |= 0x800;   // CP overflow: the FIFO is full
     if ((cp_reg16[1] & 0x08) && cp_underflow()) c |= 0x800;  // CP underflow: drained again
     return c;
+}
+
+// ---- savestates --------------------------------------------------------------------------------
+bool gx_quiet() { return done_asked == done_given; }
+
+void gx_state(StateIO& s) {
+    s.v(pi_base); s.v(pi_end); s.v(pi_wptr);
+    s.v(cp_reg16); s.v(pe_ctrl); s.v(pe_token);
+    s.v(cp); s.v(bp); s.v(xf); s.v(bp_mask); s.v(tev_shadow);
+    s.seq(stream); s.v(desync);
+    s.seq(tmem);
+    s.seq(held);
+    if (!s.loading) return;
+    // every texture binding is looked at again, and the renderer is told the registers
+    tex_dirty = 0xFF;
+    ++tex_gen;
+    std::memset(map_bound, 0, sizeof map_bound);
+    if (!video) return;
+    auto send_bp = [](uint32_t v) { put<uint8_t>(VC_BP); put<uint32_t>(v); };
+    for (uint32_t reg = 0; reg < 0x100; ++reg) {
+        // not those that do something: draw done, tokens, copies, TMEM loads
+        if (reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52 || (reg >= 0x60 && reg <= 0x66) ||
+            (reg >= 0xE0 && reg < 0xE8) || reg == 0xFE)
+            continue;
+        send_bp(reg << 24 | (bp[reg] & 0xFFFFFF));
+    }
+    for (auto& set : tev_shadow)
+        for (uint32_t i = 0; i < 8; ++i)
+            if (set[i]) send_bp((0xE0 + i) << 24 | (set[i] & 0xFFFFFF));
+    put<uint8_t>(VC_XF);
+    put<uint16_t>(0);
+    put<uint16_t>((uint16_t)0x1058);
+    std::memcpy(grow(sizeof xf), xf, sizeof xf);
+    flush(true);
 }
 
 void gx_report() {

@@ -3,7 +3,8 @@
 Three sources, most trusted first:
 
   vj/names-manual.tsv   hand-identified functions the runtime hooks, each
-                        with its evidence
+                        with its evidence (US disc, G2VE08); names-manual-eu.tsv
+                        is the same list at the European disc's (G2VP08) addresses
   debug strings         a function that loads the string "Name()" or
                         "Name(): ..." names itself (the SDK prints its own)
   signatures            build/sig_guess.tsv from vj/sigmatch.py (Dolphin's
@@ -99,7 +100,12 @@ def main():
     img = Image(a.dol)
     units, _ = symbolise(img, log=lambda m: None)
     starts = sorted(s for s, _ in units)
-    manual = dict(read_tsv(os.path.join(ROOT, "vj", "names-manual.tsv"), 1))
+    try:   # the disc's game id is next to the DOL (orig/sys/boot.bin): the European disc has its own addresses
+        gid = open(os.path.join(os.path.dirname(os.path.abspath(a.dol)), "boot.bin"), "rb").read(6)
+    except OSError:
+        gid = b"G2VE08"
+    manual_file = {b"G2VE08": "names-manual.tsv", b"G2VP08": "names-manual-eu.tsv"}.get(gid, "names-manual.tsv")
+    manual = dict(read_tsv(os.path.join(ROOT, "vj", manual_file), 1))
     strings = string_names(img, starts)
     sig = unique((x, n.split("(")[0].replace(" ", "_").replace("::", "__"))
                  for x, n in read_tsv(os.path.join(a.build_dir, "sig_guess.tsv"), 2))

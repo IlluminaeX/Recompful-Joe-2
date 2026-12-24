@@ -23,7 +23,8 @@
       ],
       "check": {
         "ids": [
-          "G2VE08"
+          "G2VE08",
+          "G2VP08"
         ]
       }
     }
@@ -67,6 +68,7 @@
       "new": {
         "scale": "auto",
         "aspect": "16:9",
+        "language": "en",
         "fullscreen": "1",
         "input": "auto",
         "face": "label",
@@ -141,6 +143,29 @@
       }
     },
     {
+      "id": "interpolation",
+      "label": "Frame interpolation",
+      "group": "Video",
+      "help": "Auto turns smooth in-between frames on whenever the picture is shown faster than 60 fps (frame limit above 60, or VSync on a screen above 60 Hz); at 60 or less it is off. Experimental; adds about one frame of delay. The game itself still runs at 60.",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "interpolation": "auto"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "interpolation": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "interpolation": "auto"
+      }
+    },
+    {
       "id": "scale",
       "label": "Resolution",
       "group": "Video",
@@ -183,17 +208,17 @@
     },
     {
       "id": "aspect",
-      "label": "Aspect ratio",
+      "label": "Widescreen",
       "group": "Video",
       "choices": [
         {
-          "label": "16:9 widescreen",
+          "label": "On (16:9)",
           "set": {
             "aspect": "16:9"
           }
         },
         {
-          "label": "4:3 original",
+          "label": "Off (4:3)",
           "set": {
             "aspect": "4:3"
           }
@@ -201,6 +226,47 @@
       ],
       "defaults": {
         "aspect": "16:9"
+      }
+    },
+    {
+      "id": "language",
+      "label": "Language (European disc)",
+      "group": "Game",
+      "help": "The European disc has English, French, German, Spanish and Italian text. The US disc is English only.",
+      "choices": [
+        {
+          "label": "English",
+          "set": {
+            "language": "en"
+          }
+        },
+        {
+          "label": "Français",
+          "set": {
+            "language": "fr"
+          }
+        },
+        {
+          "label": "Deutsch",
+          "set": {
+            "language": "de"
+          }
+        },
+        {
+          "label": "Español",
+          "set": {
+            "language": "es"
+          }
+        },
+        {
+          "label": "Italiano",
+          "set": {
+            "language": "it"
+          }
+        }
+      ],
+      "defaults": {
+        "language": "en"
       }
     },
     {

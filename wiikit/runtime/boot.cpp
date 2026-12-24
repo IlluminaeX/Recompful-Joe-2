@@ -32,6 +32,9 @@ uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2
 }  // namespace
 
 bool g_gamecube = false;
+int g_gc_language = 0;       // the console's language: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian, 5 Dutch
+bool g_disc_pal = false;     // the disc is a PAL (European) one
+bool g_pal60 = true;         // and is to run at 60 Hz (the game layer answers its question)
 uint32_t g_bus_mhz = 243;
 
 uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
@@ -73,6 +76,7 @@ uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
     const bool pal = reg.size() >= 4 ? be32(reg.data()) == 2 :
                      !std::strchr("EJKW", boot[3]);
     st32(0x800000CC, pal ? (eurgb60 && !g_gamecube ? 5 : 1) : 0);   // the TV mode: 0 NTSC, 1 PAL, 5 EuRGB60
+    g_disc_pal = pal;
     hw_vi_preset(pal);
     st32(0x800000F0, 0x01800000);                  // simulated memory size
     st32(0x800000F4, bi2_addr);

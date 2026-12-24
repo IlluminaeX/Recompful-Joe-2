@@ -15,34 +15,27 @@ std::wstring wide(const std::string& s) {
 }
 }  // namespace
 
-// Text with a black outline (a comic-book title): the glyph outlines stroked wide, then the text filled over them.
-static void outlined(HDC dc, const std::wstring& t, RECT r, UINT fmt, COLORREF fill, int stroke) {
-    SetBkMode(dc, TRANSPARENT);
-    if (stroke > 0) {
-        for (int dy = -stroke; dy <= stroke; ++dy)
-            for (int dx = -stroke; dx <= stroke; ++dx) {
-                if ((dx || dy) && dx * dx + dy * dy <= stroke * stroke + 1) {
-                    RECT o{r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
-                    SetTextColor(dc, RGB(0, 0, 0));
-                    DrawTextW(dc, t.c_str(), (int)t.size(), &o, fmt);
-                }
-            }
-    }
-    SetTextColor(dc, fill);
-    DrawTextW(dc, t.c_str(), (int)t.size(), &r, fmt);
+static int line_h(const OvLine& l, int row) { return (l.style == 1 ? row * 2 : l.style == 3 ? row * 3 / 2 : row) + (l.gap ? row / 3 : 0); }
+
+int ov_height(const std::vector<OvLine>& lines, int row_h) {
+    int h = row_h / 2;
+    for (const OvLine& l : lines) h += line_h(l, row_h);
+    return h;
 }
 
-// The panel wears the launcher's look: crimson stripes, a yellow frame, a slanted yellow bar on the chosen row,
-// Impact lettering with a black outline.
+// The menu in the launcher's colours: ink blue, one red accent, cyan values. Drawn at twice the size with
+// magenta as "nothing here" and averaged down, which smooths the rounded corners and the lettering.
 int ov_render(const std::vector<OvLine>& lines, int width, int row_h, int px, std::vector<uint8_t>& rgba) {
-    const int margin = row_h / 2;
-    const int height = margin * 2 + (int)lines.size() * row_h;
-    if (lines.empty() || width < 16 || height > 4096) return 0;
+    if (lines.empty() || width < 16) return 0;
+    const bool fps = lines.size() == 1 && lines[0].style == 4, pill = lines.size() == 1 && lines[0].style == 5;
+    const int height = fps ? row_h * 2 : pill ? row_h : ov_height(lines, row_h);
+    if (height > 2048) return 0;
+    const int S = fps ? 1 : 2, W = width * S, H = height * S;
     HDC dc = CreateCompatibleDC(nullptr);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-    bi.bmiHeader.biWidth = width;
-    bi.bmiHeader.biHeight = -height;
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -77,97 +70,98 @@ int ov_render(const std::vector<OvLine>& lines, int width, int row_h, int px, st
         DeleteObject(f); DeleteObject(kb); DeleteObject(gb); DeleteObject(gp); DeleteObject(bmp); DeleteDC(dc);
         return height;
     }
-    const COLORREF kYellow = RGB(255, 212, 0), kRed = RGB(232, 17, 45);
-    RECT all{0, 0, width, height};
-    HBRUSH bg = CreateSolidBrush(RGB(20, 0, 6)), yellow = CreateSolidBrush(kYellow), red = CreateSolidBrush(kRed);
-    FillRect(dc, &all, bg);
-    {   // diagonal stripes, as on the launcher's backdrop
-        HRGN clip = CreateRectRgn(0, 0, width, height);
-        SelectClipRgn(dc, clip);
-        HPEN stripe = CreatePen(PS_SOLID, std::max(6, row_h / 2), RGB(48, 0, 12));
-        HGDIOBJ op = SelectObject(dc, stripe);
-        int step = std::max(24, row_h * 3 / 2);
-        for (int x = -height; x < width; x += step) { MoveToEx(dc, x, height, nullptr); LineTo(dc, x + height, 0); }
-        SelectObject(dc, op);
-        DeleteObject(stripe);
-        SelectClipRgn(dc, nullptr);
-        DeleteObject(clip);
-    }
-    {   // frame: yellow, black, red
-        HPEN pens[3] = {CreatePen(PS_SOLID, 2, kYellow), CreatePen(PS_SOLID, 2, RGB(0, 0, 0)), CreatePen(PS_SOLID, 2, kRed)};
-        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH)), op = SelectObject(dc, pens[0]);
-        for (int i = 0; i < 3; ++i) {
-            SelectObject(dc, pens[i]);
-            Rectangle(dc, i * 2 + 1, i * 2 + 1, width - i * 2, height - i * 2);
-        }
+    const COLORREF kInk = RGB(18, 17, 30), kEdge = RGB(92, 98, 126), kRed = RGB(226, 30, 58), kCyan = RGB(104, 200, 240),
+                   kSoft = RGB(228, 231, 242), kDim = RGB(140, 146, 170), kLine = RGB(52, 54, 78), kWhite = RGB(255, 255, 255);
+    auto box = [&](int x0, int y0, int x1, int y1, int rad, COLORREF fill, COLORREF edge) {
+        HBRUSH b = CreateSolidBrush(fill);
+        HPEN p = CreatePen(PS_INSIDEFRAME, S, edge);
+        HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+        RoundRect(dc, x0, y0, x1, y1, rad, rad);
         SelectObject(dc, op); SelectObject(dc, ob);
-        for (HPEN h : pens) DeleteObject(h);
-    }
-    HFONT normal = CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Impact");
-    HFONT title = CreateFontW(-px * 3 / 2, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Impact");
-    HFONT hint = CreateFontW(-px * 4 / 5, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
-    const int slant = row_h / 4, stroke = std::max(1, px / 14);
-    const UINT left_fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, right_fmt = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        const OvLine& l = lines[i];
-        const int top = margin + (int)i * row_h, bot = top + row_h;
-        RECT r{margin + slant + px / 2, top, width - margin - slant - px / 2, bot};
-        if (l.style == 1) {   // the heading: a red slanted bar
-            POINT pt[4] = {{margin / 2 + slant, top + 3}, {width - margin / 2, top + 3}, {width - margin / 2 - slant, bot - 3}, {margin / 2, bot - 3}};
-            HGDIOBJ ob = SelectObject(dc, red), op = SelectObject(dc, GetStockObject(BLACK_PEN));
-            Polygon(dc, pt, 4);
-            SelectObject(dc, op); SelectObject(dc, ob);
-        } else if (l.style == 2) {   // the chosen row: a yellow slanted bar with a white rim, black edge
-            POINT pt[4] = {{margin / 2 + slant, top + 3}, {width - margin / 2, top + 3}, {width - margin / 2 - slant, bot - 3}, {margin / 2, bot - 3}};
-            HPEN white = CreatePen(PS_SOLID, 5, RGB(255, 255, 255)), black = CreatePen(PS_SOLID, 2, RGB(0, 0, 0));
-            HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH)), op = SelectObject(dc, white);
-            Polygon(dc, pt, 4);
-            SelectObject(dc, black); SelectObject(dc, yellow);
-            Polygon(dc, pt, 4);
-            SelectObject(dc, op); SelectObject(dc, ob);
-            DeleteObject(white); DeleteObject(black);
-        }
-        size_t tab = l.text.find('\t');
-        std::wstring a = wide(tab == std::string::npos ? l.text : l.text.substr(0, tab));
+        DeleteObject(p); DeleteObject(b);
+    };
+    auto rect = [&](int x0, int y0, int x1, int y1, COLORREF c) {
+        RECT r{x0, y0, x1, y1};
+        HBRUSH b = CreateSolidBrush(c);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    };
+    rect(0, 0, W, H, RGB(255, 0, 255));
+    const int R = row_h * S, P = px * S;
+    box(0, 0, W, H, pill ? R / 2 : R, kInk, kEdge);
+    HFONT normal = CreateFontW(-P, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT small_ = CreateFontW(-P * 4 / 5, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HFONT title = CreateFontW(-P * 2, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Impact");
+    const UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    auto text = [&](const std::wstring& t, RECT r, HFONT f, COLORREF c, UINT align) {
+        if (t.empty()) return;
+        SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, c);
+        DrawTextW(dc, t.c_str(), (int)t.size(), &r, fmt | align);
+    };
+    const int inset = R / 3, pad = R * 2 / 3;
+    int top = pill ? 0 : R / 4;
+    for (const OvLine& l : lines) {
+        const size_t tab = l.text.find('\t');
+        const std::wstring a = wide(tab == std::string::npos ? l.text : l.text.substr(0, tab));
         std::wstring v = tab == std::string::npos ? std::wstring() : wide(l.text.substr(tab + 1));
-        switch (l.style) {
-            case 1:   // heading: white Impact on the red bar, black outline
-                SelectObject(dc, title);
-                outlined(dc, a, r, left_fmt, RGB(255, 255, 255), stroke);
-                break;
-            case 2:   // chosen
-                SelectObject(dc, normal);
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(0, 0, 0));
-                DrawTextW(dc, a.c_str(), (int)a.size(), &r, left_fmt);
-                if (!v.empty()) DrawTextW(dc, v.c_str(), (int)v.size(), &r, right_fmt);
-                break;
-            case 3:   // the hint line
-                SelectObject(dc, hint);
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, RGB(255, 190, 150));
-                DrawTextW(dc, a.c_str(), (int)a.size(), &r, left_fmt);
-                break;
-            default:
-                SelectObject(dc, normal);
-                outlined(dc, a, r, left_fmt, RGB(255, 255, 255), 1);
-                if (!v.empty()) outlined(dc, v, r, right_fmt, kYellow, 1);
-                break;
+        if (l.gap) { rect(pad, top + R / 6, W - pad, top + R / 6 + S, kLine); top += R / 3; }
+        const int h = line_h(OvLine{l.text, l.style}, row_h) * S;
+        RECT r{pad, top, W - pad, top + h};
+        if (pill) {
+            box(R / 4, R / 4, R / 4 + 4 * S, H - R / 4, 4 * S, kRed, kRed);
+            r.left = R / 2 + 4 * S;
+            text(a, r, normal, kWhite, DT_LEFT | DT_END_ELLIPSIS);
+        } else if (l.style == 1) {   // a slanted red tab, the title, and a rule under them
+            const int y0 = top + h / 2 - P, y1 = top + h / 2 + P;
+            POINT pt[4] = {{pad + P / 3, y0}, {pad + P * 2 / 3, y0}, {pad + P / 3, y1}, {pad, y1}};
+            HBRUSH red = CreateSolidBrush(kRed);
+            HGDIOBJ ob = SelectObject(dc, red), op = SelectObject(dc, GetStockObject(NULL_PEN));
+            Polygon(dc, pt, 4);
+            SelectObject(dc, op); SelectObject(dc, ob);
+            DeleteObject(red);
+            r.left += P;
+            text(a, r, title, kWhite, DT_LEFT);
+            text(v, r, small_, kDim, DT_RIGHT);
+            rect(pad, top + h - 2 * S, W - pad, top + h, kRed);
+        } else if (l.style == 3) {
+            rect(pad, top + R / 6, W - pad, top + R / 6 + S, kLine);
+            r.top += R / 6;
+            text(a, r, small_, kDim, DT_CENTER);
+        } else {
+            const bool on = l.style == 2;
+            if (on) box(inset, top + S, W - inset, top + h - S, R / 2, kRed, RGB(255, 150, 164));
+            text(a, r, normal, on ? kWhite : kSoft, DT_LEFT);
+            if (l.sub) v = L"\u203A";
+            else if (on && l.arrows) v = L"\u2039   " + v + L"   \u203A";
+            text(v, r, normal, on ? kWhite : l.sub ? kDim : kCyan, DT_RIGHT);
         }
+        top += h;
     }
     GdiFlush();
     rgba.resize((size_t)width * height * 4);
     const uint8_t* s = (const uint8_t*)bits;
-    for (size_t i = 0; i < (size_t)width * height; ++i) {
-        rgba[i * 4] = s[i * 4 + 2]; rgba[i * 4 + 1] = s[i * 4 + 1]; rgba[i * 4 + 2] = s[i * 4]; rgba[i * 4 + 3] = 240;
-    }
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            int sum[3] = {0, 0, 0}, n = 0;
+            for (int j = 0; j < S; ++j)
+                for (int i = 0; i < S; ++i) {
+                    const uint8_t* q = s + ((size_t)(y * S + j) * W + x * S + i) * 4;
+                    if (q[0] == 255 && q[1] == 0 && q[2] == 255) continue;
+                    sum[0] += q[2]; sum[1] += q[1]; sum[2] += q[0]; ++n;
+                }
+            uint8_t* o = &rgba[((size_t)y * width + x) * 4];
+            for (int k = 0; k < 3; ++k) o[k] = (uint8_t)(n ? sum[k] / n : 0);
+            o[3] = (uint8_t)(n * 246 / (S * S));
+        }
     SelectObject(dc, old);
-    DeleteObject(normal); DeleteObject(title); DeleteObject(hint);
-    DeleteObject(bg); DeleteObject(yellow); DeleteObject(red);
+    DeleteObject(normal); DeleteObject(small_); DeleteObject(title);
     DeleteObject(bmp);
     DeleteDC(dc);
     return height;
 }
 #else
+int ov_height(const std::vector<OvLine>&, int) { return 0; }
 int ov_render(const std::vector<OvLine>&, int, int, int, std::vector<uint8_t>&) { return 0; }
 #endif

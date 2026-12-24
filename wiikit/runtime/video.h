@@ -34,7 +34,7 @@ struct GVtx {
 };
 static_assert(sizeof(GVtx) == 132, "GVtx layout");
 
-enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB, VC_FRAME, VC_DRAWDONE };
+enum : uint8_t { VC_BP = 1, VC_XF, VC_DRAW, VC_TEXUP, VC_TEXBIND, VC_TEXEFB,VC_FRAME, VC_DRAWDONE };
 enum : uint8_t { VTX_COL0 = 1, VTX_COL1 = 2, VTX_NRM = 4, VTX_NBT = 8 };
 
 // gxshader.cpp: a register that shapes a program's code, masked to the bits
@@ -84,6 +84,8 @@ struct VideoOptions {
     std::string ini_path;                    // recompful.ini: the menu saves its settings there
     int vsync = 0;                           // --vsync: 1 = swap on the monitor's refresh (else VI paces the presents)
     int fps_cap = 0;                         // --fps-cap N: present at most N frames a second (0 = every frame the game makes)
+    bool wide_fix = true;                    // widescreen: the picture is made 16:9 (else the 4:3 one is stretched)
+    bool interp = true;                     // --interp: frame interpolation (the picture is shown at the display rate, in-between frames made from motion)
     int aniso = 1;                           // --aniso N: anisotropic filtering, 1 (off) .. 16, for textures that have mip levels
     int input = -1;                          // channel 1's sources, INPUT_MODE_* (windows.h has INPUT_*); -1: the key file's
 };

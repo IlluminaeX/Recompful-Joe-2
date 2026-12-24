@@ -17,8 +17,14 @@
 #include <vector>
 
 int wiiboot_main(int argc, char** argv);
+#include "achieve.h"
 
-#define RECOMPFUL_VERSION "1.0"
+#define RECOMPFUL_VERSION "1.1"
+
+// Laptops with two GPUs: these two names, exported by the exe, tell the NVIDIA and AMD drivers to run the game on
+// the fast one. Without them Windows starts an OpenGL program on the integrated GPU.
+extern "C" __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+extern "C" __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 namespace {
 
@@ -232,6 +238,7 @@ int main(int, char**) {
         else rest.push_back(s);
     }
     const std::wstring data = data_dir(inst, dataArg);
+    g_app_version = RECOMPFUL_VERSION;
     if (doLauncher) return start_launcher(inst) ? 0 : 1;
     if (doCheck) return is_ready(inst, data) ? 0 : 3;
     if (doPrepare) {
@@ -254,18 +261,18 @@ int main(int, char**) {
             char head[256] = {};
             size_t n = fread(head, 1, sizeof head - 1, kf);
             fclose(kf);
-            if (!strstr(std::string(head, n).c_str(), "keys-version: 4"))
+            if (!strstr(std::string(head, n).c_str(), "keys-version: 5"))
                 MoveFileExW(kp.c_str(), (data + L"\\keys.old.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
         }
     }
     CopyFileW((inst + L"\\keys.txt").c_str(), (data + L"\\keys.txt").c_str(), TRUE);   // default key map; never overwrites
     SetCurrentDirectoryW(data.c_str());
     {   // a program with no console: its log goes to a file
-        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (!h || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {
-            _wfreopen((data + L"\\run.log").c_str(), L"wb", stdout);
-            _wfreopen((data + L"\\run.log").c_str(), L"ab", stderr);
-        }
+        // always, even when a launcher gave us a pipe: crash reports need the file
+        // emptied first, then BOTH streams append: two handles with their own positions would write over each other
+        if (FILE* f = _wfopen((data + L"\\run.log").c_str(), L"wb")) std::fclose(f);
+        _wfreopen((data + L"\\run.log").c_str(), L"ab", stdout);
+        _wfreopen((data + L"\\run.log").c_str(), L"ab", stderr);
     }
     SetUnhandledExceptionFilter(crash_filter);
     write_header(data);

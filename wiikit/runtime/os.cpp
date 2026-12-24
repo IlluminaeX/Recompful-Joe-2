@@ -22,6 +22,7 @@
 // point, unless the handler rescheduled first: then this host thread parks
 // inside SelectThread like any other, still inside the delivery.
 #include "rt.h"
+#include "savestate.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -70,6 +71,7 @@ struct HostThread {
     bool zombie = false;                 // its guest thread was re-created: unwind and end
     std::vector<uint32_t> delivering;    // contexts interrupted on this host thread
     PPCContext* cur = &c;                // the registers in use: c, or a handler's copy
+    std::vector<uint32_t> resume;        // a thread rebuilt from a savestate: its return points
 #ifdef _WIN32
     HANDLE handle = nullptr;             // for the sampling profiler
 #endif
@@ -121,6 +123,11 @@ void thread_body(HostThread* h, uint32_t entry) {
             wait_baton(lk);
         }
         PPCContext& c = h->c;
+        if (!h->resume.empty()) {            // from where it waited inside OSLoadContext
+            for (size_t i = 0; i + 1 < h->resume.size(); ++i) ppc_resume(c, h->resume[i]);
+            ppc_call_indirect(c, h->resume.back());          // OSExitThread
+            rt_die("thread %08X: OSExitThread returned", h->ctx);
+        }
         if (!entry) entry = ld32(h->ctx + CTX_SRR0);
         uint32_t exit_fn = c.lr;             // OSCreateThread points LR at OSExitThread
         ppc_call_indirect(c, entry);
@@ -401,6 +408,133 @@ LONG WINAPI on_crash(EXCEPTION_POINTERS* ep) {
 #endif
 
 }  // namespace
+
+// ---- savestates --------------------------------------------------------------------------------
+namespace {
+
+constexpr uint32_t THREAD_STATE = 0x2C8;       // OSThread.state: 0 or 8 once it has ended
+
+// where a thread is: the guest return addresses up its stack
+std::vector<uint32_t> call_chain(const PPCContext& c) {
+    auto in_ram = [](uint32_t a) { return a >= 0x80000000u && a < 0x81800000u && !(a & 3); };
+    std::vector<uint32_t> out{c.lr};
+    uint32_t sp = c.r[1];
+    for (int i = 0; i < 64 && in_ram(sp); ++i) {
+        sp = ld32(sp);
+        if (!in_ram(sp)) break;
+        out.push_back(ld32(sp + 4));
+    }
+    return out;
+}
+
+struct ThreadRec {
+    uint32_t ctx = 0;
+    PPCContext c{};
+    std::vector<uint32_t> chain;               // empty for the thread at the savestate point
+};
+
+struct OsState {
+    uint32_t running = 0;
+    std::vector<uint32_t> running_chain;
+    std::vector<ThreadRec> threads;
+    std::vector<uint32_t> fresh;
+    uint64_t tb = 0, dec_left = 0;
+    uint8_t dec_armed = 0;
+    void io(StateIO& s) {
+        s.v(running);
+        s.seq(running_chain);
+        uint32_t n = (uint32_t)threads.size();
+        s.v(n);
+        if (s.loading) threads.resize(s.ok && n < 64 ? n : 0);
+        for (auto& t : threads) { s.v(t.ctx); s.v(t.c); s.seq(t.chain); }
+        s.seq(fresh);
+        s.v(tb);
+        s.v(dec_left);
+        s.v(dec_armed);
+        s.raw(g_ppc_spr, sizeof g_ppc_spr);
+    }
+};
+
+OsState g_pending_state;
+
+bool live_thread(uint32_t ctx) {
+    const uint16_t st = ld16(ctx + THREAD_STATE);
+    return st != 0 && st != 8;
+}
+
+}  // namespace
+
+// false while a thread is inside an interrupt: its host stack could not be rebuilt
+bool os_state_save(StateIO& s, const PPCContext& running) {
+    OsState o;
+    std::lock_guard<std::mutex> lk(g_mx);
+    o.running = t_self->ctx;
+    o.running_chain = call_chain(running);
+    if (!t_self->delivering.empty()) return false;
+    for (auto& [ctx, t] : g_by_ctx) {
+        if (t == t_self || t->zombie || g_fresh.count(ctx) || !live_thread(ctx)) continue;
+        if (!t->delivering.empty()) return false;
+        std::vector<uint32_t> chain = call_chain(t->c);
+        if (chain.size() < 2 || !ppc_lookup(chain.back())) return false;
+        o.threads.push_back({ctx, t->c, std::move(chain)});
+    }
+    o.threads.push_back({o.running, running, {}});
+    for (auto& [ctx, f] : g_fresh) o.fresh.push_back(ctx);
+    {
+        std::lock_guard<std::mutex> ck(g_clock_mx);
+        o.tb = os_tb_now();
+        o.dec_armed = g_dec_armed;
+        o.dec_left = g_dec_deadline - o.tb;
+    }
+    o.io(s);
+    return true;
+}
+
+bool os_state_load_check(StateIO& s, const PPCContext& running, std::string& why) {
+    OsState o;
+    o.io(s);
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (!s.ok || o.running != t_self->ctx) { why = "the state has another main thread"; return false; }
+    if (!t_self->delivering.empty()) { why = "inside an interrupt"; return false; }
+    if (call_chain(running) != o.running_chain) { why = "the main thread is somewhere else"; return false; }
+    g_pending_state = std::move(o);
+    return true;
+}
+
+// The thread at the savestate point takes its registers; every other one is ended
+// and made again, to go on from where the state's thread was waiting.
+void os_state_load_apply(PPCContext& running) {
+    OsState& o = g_pending_state;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        for (auto it = g_by_ctx.begin(); it != g_by_ctx.end();) {
+            if (it->second == t_self) { ++it; continue; }
+            it->second->zombie = true;
+            it->second->cv.notify_one();
+            it = g_by_ctx.erase(it);
+        }
+        for (auto& r : o.threads) {
+            if (r.ctx == o.running) { running = r.c; continue; }
+            HostThread* t = new HostThread;
+            t->ctx = r.ctx;
+            t->c = r.c;
+            t->resume = std::move(r.chain);
+            g_by_ctx[r.ctx] = t;
+            spawn(t, 0);
+        }
+        g_fresh.clear();
+        for (uint32_t ctx : o.fresh) g_fresh[ctx] = true;
+    }
+    {
+        // the time base goes back: the game's alarms hold values of it
+        std::lock_guard<std::mutex> ck(g_clock_mx);
+        g_tb_offset += (int64_t)(o.tb - os_tb_now());
+        g_dec_armed = o.dec_armed;
+        g_dec_deadline = o.tb + o.dec_left;
+    }
+    clock_kick();
+    os_raise();                                // whatever the devices now have pending
+}
 
 // ---- services ----------------------------------------------------------------------------------
 uint64_t os_tb_now() {

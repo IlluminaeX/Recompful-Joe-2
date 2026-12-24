@@ -55,6 +55,7 @@ struct PPCContext {
     uint32_t sr[16];
     uint32_t spr[1024]; // every other SPR, by number
     uint32_t reserve;   // lwarx reservation address
+    uint32_t resume;    // a return point to go on from (ppc_resume); 0 while running
 };
 
 typedef void (*PPCFunc)(PPCContext&);

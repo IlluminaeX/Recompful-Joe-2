@@ -19,6 +19,12 @@ void rt_load_symbols(const char* tsv);
 std::string rt_name(uint32_t addr);               // "func+0x12", or the hex address
 [[noreturn]] void rt_die(const char* fmt, ...);
 void rt_log(const char* fmt, ...);                 // stderr, one line
+// A file name without its folders: logs go into crash reports, and folders can hold the player's name.
+inline const char* rt_file(const char* p) {
+    const char* n = p;
+    for (; *p; ++p) if (*p == '/' || *p == '\\') n = p + 1;
+    return n;
+}
 // The guest call chain from a context: LR, then the saved LRs up the back chain.
 void rt_backtrace(const PPCContext& c, FILE* out, int max = 24);
 
@@ -55,6 +61,9 @@ std::string guest_cstr(uint32_t addr, size_t max = 256);
 // controllers and the memory cards at their registers, and a 162 MHz bus
 // (the Wii's is 243 MHz). The time base counts at a quarter of the bus.
 extern bool g_gamecube;
+extern bool g_disc_pal;
+extern bool g_pal60;                               // a PAL disc runs at 60 Hz (ini pal60)
+extern int g_gc_language;
 extern uint32_t g_bus_mhz;                        // 243 on the Wii, 162 on the GameCube
 static inline uint64_t tb_hz() { return (uint64_t)g_bus_mhz * 250000; }
 
@@ -77,6 +86,7 @@ void gx_submit_pending();                         // after a burst, outside g_hw
 // on the host GPU only). False if no copy was made to addr (physical).
 bool gx_copy_to_ram(uint32_t addr);
 void gx_draw_done_reached();                      // the renderer: the game's draw-done point is drawn
+void ppc_resume(PPCContext& c, uint32_t addr);   // savestates: continue a function at a return point
 void hw_run_locked(const std::function<void()>& fn);   // run fn holding the hardware lock
 
 // ---- the hardware (hw.cpp) -----------------------------------------------------------

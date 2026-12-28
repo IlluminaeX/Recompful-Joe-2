@@ -274,7 +274,24 @@ void ensure_tex(Tex& t, int w, int h, int levels) {
 
 void APIENTRY gl_debug(GLenum, GLenum type, GLuint, GLenum severity, GLsizei, const GLchar* msg, const void*) {
     if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;
+    static const bool all = std::getenv("WIIKIT_GLDEBUG") != nullptr;
+    static std::atomic<int> said{0};
+    if (!all && (type != GL_DEBUG_TYPE_ERROR || said.fetch_add(1) >= 20)) return;
     rt_log("gl: %s%s", type == GL_DEBUG_TYPE_ERROR ? "error: " : "", msg);
+}
+
+// the window and the screen it is on: at the start, and when either changes
+void log_window() {
+    int ww = 0, wh = 0;
+    SDL_GetWindowSizeInPixels(win, &ww, &wh);
+    const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
+    char line[160];
+    std::snprintf(line, sizeof line, "video: window %d x %d, %s; screen %d x %d at %.0f Hz (scale %.0f%%)", ww, wh,
+                  SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN ? "fullscreen" : "windowed", dm ? dm->w : 0, dm ? dm->h : 0,
+                  dm ? dm->refresh_rate : 0.f, SDL_GetWindowDisplayScale(win) * 100);
+    static std::string last;
+    static int said = 0;
+    if (line != last && said++ < 8) rt_fact("%s", (last = line).c_str());
 }
 
 // ---- the EFB copy pass --------------------------------------------------------------------------
@@ -1401,7 +1418,7 @@ void pad_added(SDL_JoystickID id) {
     SDL_Gamepad* g = SDL_OpenGamepad(id);
     if (!g) { rt_log("video: pad %s: %s", SDL_GetGamepadNameForID(id), SDL_GetError()); return; }
     chan_pad[chan] = g;
-    rt_log("video: pad \"%s\" (%s) on channel %d%s", SDL_GetGamepadName(g),
+    rt_fact("video: pad \"%s\" (%s) on channel %d%s", SDL_GetGamepadName(g),
            SDL_GetGamepadStringForType(SDL_GetGamepadType(g)), chan + 1,
            chan == 0 && input_mode() == INPUT_MODE_AUTO ? ", with the keyboard and the mouse" : "");
 }
@@ -1975,6 +1992,90 @@ bool dump_due() {
     return cnt.presents >= from && cnt.presents % (uint64_t)opt.dump_every == 0;
 }
 
+// ---- the picture to the window ------------------------------------------------------------------
+// Normally a framebuffer blit. A player on integrated Intel graphics got an all-black screen with nothing wrong in the
+// log, so the first pictures are read back: if the game's picture is not black but the window's is, the blit is not
+// working on that driver and the picture is drawn with a shader from then on. The log says what was found.
+// WIIKIT_PRESENT=draw forces the shader; WIIKIT_BLITBREAK=1 leaves the blit out, to test the fallback.
+const char* SCREEN_FS = R"(#version 450 core
+layout(binding = 0) uniform sampler2D u_pic;
+layout(location = 0) uniform vec4 u_dst;   // the picture in the window
+layout(location = 1) uniform vec2 u_src;   // left and right edge in the texture
+out vec4 o;
+void main() {
+    vec2 p = (gl_FragCoord.xy - u_dst.xy) / u_dst.zw;
+    o = vec4(texture(u_pic, vec2(mix(u_src.x, u_src.y, p.x), 1.0 - p.y)).rgb, 1.0);   // top row first
+}
+)";
+
+bool screen_by_shader = std::getenv("WIIKIT_PRESENT") && std::string(std::getenv("WIIKIT_PRESENT")) == "draw";
+
+void screen_draw(const Tex& t, int sx0, int sx1, int dx, int dy, int dw, int dh) {
+    if (!screen_by_shader) {
+        static const bool broken = std::getenv("WIIKIT_BLITBREAK") != nullptr;
+        glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
+        if (!broken)
+            glBlitNamedFramebuffer(copy_fbo, 0, sx0, 0, sx1, t.h, dx, dy + dh, dx + dw, dy,   // top row first
+                                   GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        return;
+    }
+    static GLuint prog = 0, smp = 0;
+    if (!prog) {
+        prog = link(FULLSCREEN_VS, SCREEN_FS);
+        glCreateSamplers(1, &smp);
+        glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glSamplerParameteri(smp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(smp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(smp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glViewport(dx, dy, dw, dh);
+    glUseProgram(prog);
+    glBindSampler(0, smp);
+    glBindTextureUnit(0, t.name);
+    glProgramUniform4f(prog, 0, (float)dx, (float)dy, (float)dw, (float)dh);
+    glProgramUniform2f(prog, 1, (float)sx0 / t.w, (float)sx1 / t.w);
+    glBindVertexArray(empty_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(vao);
+}
+
+int brightest(const std::vector<uint8_t>& px) {   // of RGBA pixels, the colours only
+    int m = 0;
+    for (size_t i = 0; i + 3 < px.size(); i += 4) m = std::max({m, (int)px[i], (int)px[i + 1], (int)px[i + 2]});
+    return m;
+}
+
+// after the picture is in the back buffer, before the overlay; every half second until it has been seen to arrive
+void screen_check(const Tex& t, int sx0, int sx1, int dx, int dy, int dw, int dh) {
+    static bool done = false, told_black = false;
+    static int blacks = 0;
+    if (done || cnt.presents % 30 != 0) return;
+    std::vector<uint8_t> src((size_t)t.w * t.h * 4), dst((size_t)dw * dh * 4);
+    glGetTextureImage(t.name, 0, GL_RGBA, GL_UNSIGNED_BYTE, (GLsizei)src.size(), src.data());
+    const int in = brightest(src);
+    if (in < 48) {   // nothing to compare with: the game's picture itself is (nearly) black
+        if (++blacks == 20 && !told_black) { told_black = true; rt_fact("video: screen check: the game's picture is black (gl error %x)", glGetError()); }
+        return;
+    }
+    glReadPixels(dx, dy, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, dst.data());
+    const int out = brightest(dst);
+    const unsigned err = glGetError();
+    if (out >= 8) {
+        done = true;
+        rt_fact("video: screen check: ok by %s (picture %d, window %d, gl error %x)", screen_by_shader ? "shader" : "blit", in, out, err);
+    } else if (!screen_by_shader) {
+        screen_by_shader = true;
+        rt_fact("video: screen check: the picture does not reach the window (picture %d, window %d, gl error %x): drawing it instead", in, out, err);
+    } else {
+        done = true;
+        rt_fact("video: screen check: the window stays black (picture %d, window %d, gl error %x)", in, out, err);
+    }
+}
+
 void present() {
     ++cnt.presents;
     const bool interp = interp_on();
@@ -2033,6 +2134,7 @@ void present() {
     const uint64_t h_now = cpu_drawn ? xfb_mem_hash(xa) : 0;
     const bool fresh = cpu_drawn != l_cpu || (cpu_drawn ? (h_now != l_hash || xa != l_xa) : (xfb_serial != l_serial || xa != l_xa));
     l_cpu = cpu_drawn; l_hash = h_now; l_serial = xfb_serial; l_xa = xa;
+    if (fresh) rt_frame_shown();   // a NEW picture: a frozen game still has its last one redrawn
     if (cpu_drawn && fresh) {
         int w = (int)(xfb_stride.load() / 2), h = (int)std::clamp<uint32_t>(vi_lines.load(), 240, 576);
         static std::vector<uint8_t> rgba;
@@ -2069,9 +2171,8 @@ void present() {
         int sx0 = crop ? t.w / 8 : 0, sx1 = crop ? t.w - t.w / 8 : t.w;
         int dx = (int)std::lround(r.x), dy = (int)std::lround(r.y);
         int dw = (int)std::lround(r.w), dh = (int)std::lround(r.h);
-        glNamedFramebufferTexture(copy_fbo, GL_COLOR_ATTACHMENT0, t.name, 0);
-        glBlitNamedFramebuffer(copy_fbo, 0, sx0, 0, sx1, t.h, dx, dy + dh, dx + dw, dy,   // top row first
-                               GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        screen_draw(t, sx0, sx1, dx, dy, dw, dh);
+        if (dw > 0 && dh > 0) screen_check(t, sx0, sx1, dx, dy, dw, dh);
     }
     achieve_frame();
     ov_draw(ww, wh);
@@ -2296,11 +2397,12 @@ void video_run(const char* title) {
     SDL_GL_MakeCurrent(win, ctx);
     SDL_GL_SetSwapInterval(opt.vsync ? 1 : 0);   // else VI paces the presents
     if (!gl_load()) rt_die("video: OpenGL functions missing");
-    rt_log("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
-    if (debug) {
-        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
-        glDebugMessageCallback(gl_debug, nullptr);
-    }
+    rt_fact("video: %s, %s", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
+    if (debug) glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+    glDebugMessageCallback(gl_debug, nullptr);   // always: the driver's errors belong in a report (gl_debug limits them)
+    if (debug) glEnable(GL_DEBUG_OUTPUT);
+    log_window();
+    rt_watch_start();
     wake = SDL_CreateSemaphore(0);
     load_keys(opt.keys.empty() ? std::string("keys.txt") : opt.keys);
     if (opt.face >= 0) face_by_label = opt.face != 0;
@@ -2321,7 +2423,7 @@ void video_run(const char* title) {
         bool discrete = gpu.find("Arc(TM) A") != std::string::npos || gpu.find("Arc(TM) B") != std::string::npos;
         if (intel && !discrete && S > 2) { S = 2; rt_log("video: integrated Intel graphics: Auto resolution limited to 2x"); }
     }
-    rt_log("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
+    rt_fact("video: internal resolution x%d (EFB %d x %d)", S, EFB_W * S, EFB_H * S);
     setup();
     warm_start();
 
@@ -2334,6 +2436,9 @@ void video_run(const char* title) {
         bool quit = false;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) quit = true;
+            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) log_window();
+            if (e.type == SDL_EVENT_WINDOW_MINIMIZED) rt_log("video: window minimised");
+            if (e.type == SDL_EVENT_WINDOW_RESTORED) rt_log("video: window restored");
             if (ov_event(e)) continue;
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) pad_added(e.gdevice.which);
             if (e.type == SDL_EVENT_GAMEPAD_REMOVED) pad_removed(e.gdevice.which);
@@ -2360,6 +2465,7 @@ void video_run(const char* title) {
                    (unsigned long long)cnt.draws, (unsigned long long)cnt.programs,
                    (unsigned long long)cnt.linked, (unsigned long long)cnt.cached);
             gx_report();
+            rt_end(ov_quit ? "quit from the menu" : "window closed (or test run time over)");
             std::fflush(stdout);
             std::_Exit(0);
         }

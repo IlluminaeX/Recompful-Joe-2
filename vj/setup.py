@@ -35,11 +35,18 @@ def disc_id():   # the game id of the extracted disc (orig/sys/boot.bin)
     try: return open(os.path.join(orig, "sys", "boot.bin"), "rb").read(6)
     except OSError: return b""
 
+def from_disc(inner):
+    # dtk reads "C:\x.iso:inner" as "\x.iso" on the current drive: the drive letter is lost, so a disc on another drive
+    # than ours is "not found". Run it in the disc's folder and name the file alone (this also keeps folders out of logs).
+    folder, name = os.path.split(os.path.abspath(a.iso))
+    return name + ":" + inner, folder
+
 def iso_id():   # the game id of the disc image the player chose, read without extracting the whole disc
     tmp = os.path.join(data, "disc-id.tmp")
     try:
         os.makedirs(data, exist_ok=True)
-        subprocess.run([dtk, "vfs", "cp", a.iso + ":sys/boot.bin", tmp], capture_output=True)
+        src, folder = from_disc("sys/boot.bin")
+        subprocess.run([dtk, "vfs", "cp", src, tmp], cwd=folder, capture_output=True)
         return open(tmp, "rb").read(6)
     except OSError: return b""
     finally:
@@ -82,7 +89,8 @@ if disc_id() not in DISCS or (want in DISCS and want != disc_id()):
     if not a.iso or not os.path.exists(a.iso): say("WRONG choose your game disc first"); sys.exit(2)
     say("STEP Extracting the game files from your disc"); say("PROGRESS 2")
     shutil.rmtree(orig, ignore_errors=True)
-    p = subprocess.Popen([dtk, "vfs", "cp", a.iso + ":", orig], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    src, folder = from_disc("")
+    p = subprocess.Popen([dtk, "vfs", "cp", src, orig], cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     while p.poll() is None:
         time.sleep(0.5)
         sz = 0
@@ -93,7 +101,7 @@ if disc_id() not in DISCS or (want in DISCS and want != disc_id()):
         say("PROGRESS", 2 + min(58, int(sz / 1.36e9 * 58)))
     err = p.stderr.read().decode("utf-8", "replace")
     if p.returncode or not os.path.exists(os.path.join(orig, "sys", "boot.bin")):
-        shutil.rmtree(orig, ignore_errors=True); say("WRONG that file is not a readable GameCube disc image" if "not an archive" in err else "ERROR extraction failed: " + err[-300:]); sys.exit(2)
+        shutil.rmtree(orig, ignore_errors=True); say("WRONG that file is not a readable GameCube disc image" if "not an archive" in err else "ERROR extraction failed: " + err[-4000:]); sys.exit(2)
     gid = disc_id()
     if gid not in DISCS:
         shutil.rmtree(orig, ignore_errors=True)
@@ -104,7 +112,7 @@ py = sys.executable
 os.makedirs(work, exist_ok=True)
 def run(args, what):
     r = subprocess.run([py, "-X", "utf8", "-B"] + args, cwd=ROOT, capture_output=True, text=True)
-    if r.returncode: say(f"ERROR {what} failed: " + (r.stdout + r.stderr)[-500:]); sys.exit(2)
+    if r.returncode: say(f"ERROR {what} failed: " + (r.stdout + r.stderr)[-4000:]); sys.exit(2)
 
 # 2. names, 3. recompile
 say("STEP Analysing the game code")
@@ -129,7 +137,7 @@ for line in p.stdout:
         d, t = line.split()[1:3]; say("PROGRESS", 72 + int(26 * int(d) / int(t)))
 err = p.stderr.read()
 if p.wait() or not os.path.exists(dll):
-    say("ERROR compiling failed: " + err[-500:]); sys.exit(2)
+    say("ERROR compiling failed: " + err[-4000:]); sys.exit(2)
 shutil.rmtree(work, ignore_errors=True)       # the generated C++ is not kept
 open(stampf, "w").write(stamp())
 say("PROGRESS 100"); say("DONE")

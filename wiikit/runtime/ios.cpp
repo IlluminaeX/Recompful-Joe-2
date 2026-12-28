@@ -321,6 +321,7 @@ struct ES : Device {
             return 0;
         case 0x08: case 0x25:                         // LaunchTitle
             rt_log("ios: the game launches another title: leaving");
+            rt_end("the game asked to leave (it launches another title)");
             std::fflush(stdout);
             std::_Exit(0);
         }

@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::duration<double>(vo.quit_after));
         gx_report();
         std::fflush(stdout);
+        rt_end("test run time over");
         std::_Exit(0);
     }
     for (;;) std::this_thread::sleep_for(std::chrono::hours(1));

@@ -39,12 +39,12 @@ uint32_t g_bus_mhz = 243;
 
 uint32_t boot_disc(const char* extract_dir, bool eurgb60) {
     std::string root = extract_dir;
-    if (!disc_open(extract_dir)) rt_die("%s: no sys/boot.bin and sys/fst.bin", extract_dir);
+    if (!disc_open(extract_dir)) rt_die("%s: no sys/boot.bin and sys/fst.bin", rt_file(extract_dir));
     g_gamecube = disc_is_gamecube();
     if (g_gamecube) g_bus_mhz = 162;
     const int shift = g_gamecube ? 0 : 2;          // boot.bin's offsets: >> 2 on the Wii
     uint32_t entry = mem_load_dol((root + "/sys/main.dol").c_str());
-    if (!entry) rt_die("%s/sys/main.dol: cannot load", extract_dir);
+    if (!entry) rt_die("%s/sys/main.dol: cannot load", rt_file(extract_dir));
     const std::vector<uint8_t>& boot = disc_boot();
     std::vector<uint8_t> bi2 = slurp(root + "/sys/bi2.bin"), tmd = slurp(root + "/tmd.bin");
     const std::vector<uint8_t>& fst = disc_fst();

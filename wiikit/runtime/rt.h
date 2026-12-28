@@ -18,7 +18,12 @@ extern uint32_t (*g_efb_peek)(uint32_t addr);
 void rt_load_symbols(const char* tsv);
 std::string rt_name(uint32_t addr);               // "func+0x12", or the hex address
 [[noreturn]] void rt_die(const char* fmt, ...);
-void rt_log(const char* fmt, ...);                 // stderr, one line
+void rt_log(const char* fmt, ...);                 // stderr, one line, with the seconds since the start
+// ---- what a player's report needs (RecompLauncher sends the end of the log) --------------
+void rt_fact(const char* fmt, ...);                // rt_log, and repeated in the end summary
+void rt_end(const char* why);                      // the end summary, once: before every exit
+void rt_frame_shown(int presents = 1);             // the game gave a new picture (for stall detection)
+void rt_watch_start();                             // a thread that notes stalls and a line now and then
 // A file name without its folders: logs go into crash reports, and folders can hold the player's name.
 inline const char* rt_file(const char* p) {
     const char* n = p;

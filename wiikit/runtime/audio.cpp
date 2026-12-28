@@ -68,12 +68,12 @@ void audio_init(bool enabled) {
     stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (!stream) { rt_log("audio: no device: %s", SDL_GetError()); return; }
     stream_rate = 32000;                             // paused until kTarget is queued
-    rt_log("audio: %s", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
+    rt_fact("audio: %s", SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream)));
     {   // what the device really runs at (a report log with endless drops had no way to tell)
         SDL_AudioSpec dspec = {};
         int frames = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &dspec, &frames))
-            rt_log("audio: device %d Hz, %d channels, %d frames per buffer", dspec.freq, dspec.channels, frames);
+            rt_fact("audio: device %d Hz, %d channels, %d frames per buffer", dspec.freq, dspec.channels, frames);
     }
 }
 

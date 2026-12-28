@@ -85,16 +85,16 @@ MemCard::MemCard(const std::string& path, bool japanese) : path_(path) {
         tmp += ".new";
         std::FILE* t = std::fopen(tmp.string().c_str(), "wb");
         if (!t || std::fwrite(fresh.data(), 1, fresh.size(), t) != fresh.size() || std::fclose(t) != 0)
-            throw std::runtime_error("cannot create the memory card " + tmp.string());
+            throw std::runtime_error("cannot create the memory card " + std::string(rt_file(tmp.string().c_str())));
         fs::rename(tmp, p);
     }
     auto size = fs::file_size(p);
     if (size < 4 * MBIT || size > 128 * MBIT || (size & (size - 1)))
-        throw std::runtime_error(path + ": not a raw GameCube memory card (" + std::to_string(size) + " bytes)");
+        throw std::runtime_error(std::string(rt_file(path.c_str())) + ": not a raw GameCube memory card (" + std::to_string(size) + " bytes)");
     file_ = std::fopen(p.string().c_str(), "r+b");
-    if (!file_) throw std::runtime_error("cannot open the memory card " + path);
+    if (!file_) throw std::runtime_error("cannot open the memory card " + std::string(rt_file(path.c_str())));
     flash_.resize(size);
-    if (std::fread(flash_.data(), 1, size, file_) != size) throw std::runtime_error("cannot read " + path);
+    if (std::fread(flash_.data(), 1, size, file_) != size) throw std::runtime_error("cannot read " + std::string(rt_file(path.c_str())));
 }
 
 MemCard::~MemCard() {

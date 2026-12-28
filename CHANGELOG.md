@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1
+
+- Better `run.log` and `setup.log` for problem reports: a summary at the end of every run (system, settings, graphics, audio, pads), notes when the picture stops, timestamps, the last lines of a run that did not end properly, and fuller setup errors. Folder paths are kept out. Nothing is sent automatically.
+- Possible fix for an all-black screen (reported on integrated Intel graphics with Recompful Joe, not reproduced): the game checks that its picture reaches the window and draws it another way if it does not. `run.log` says what it found.
+- Fixed: setup failed with "extraction failed: ... not found" when the disc image was on a different drive from the game.
+
 ## 1.1
 - Brings in what Recompful Joe got after its 1.0 (runtime and launcher), for Viewtiful Joe 2.
 - Savestates, four slots: F5 saves, F8 loads, or use the F1 menu. A state can be loaded after restarting the game; loading during a movie skips the movie first. States are kept in `data/saves/states`. A state does not turn the memory card back, and cannot be taken during movies.

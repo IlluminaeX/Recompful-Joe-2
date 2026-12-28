@@ -10,6 +10,7 @@
 // Windows subsystem: no console window ever; the runtime's log goes to <data>/run.log.
 #include <windows.h>
 #include <shellapi.h>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,8 +19,12 @@
 
 int wiiboot_main(int argc, char** argv);
 #include "achieve.h"
+#include "rt.h"
+#include <csignal>
+#include <ctime>
+#include <exception>
 
-#define RECOMPFUL_VERSION "1.1"
+#define RECOMPFUL_VERSION "1.1.1"
 
 // Laptops with two GPUs: these two names, exported by the exe, tell the NVIDIA and AMD drivers to run the game on
 // the fast one. Without them Windows starts an OpenGL program on the integrated GPU.
@@ -42,6 +47,27 @@ std::string where(void* a) {   // "recompful.dll+0x1234": which module, and wher
     return out;
 }
 
+// Logs go into reports: the player's folders are cut out of whatever could name one. Either slash, doubled ones
+// (Python prints paths that way) and any letter case are matched.
+using Cuts = std::vector<std::pair<std::string, std::string>>;
+Cuts g_cut;   // the data, program and user folders, for the crash report
+std::string without_folders(std::string s, const Cuts& cut) {
+    auto plain = [](std::string x) {
+        for (char& c : x) c = c == '\\' ? '/' : (char)std::tolower((unsigned char)c);
+        return x;
+    };
+    for (const auto& [folder, name] : cut) {
+        if (folder.size() < 4) continue;
+        std::string doubled;
+        for (char c : plain(folder)) doubled += c == '/' ? "//" : std::string(1, c);
+        for (const std::string& f : {plain(folder), doubled})
+            for (size_t i = 0; (i = plain(s).find(f, i)) != std::string::npos; i += name.size()) s.replace(i, f.size(), name);
+    }
+    return s;
+}
+
+std::string utf8(const std::wstring& w);
+
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     static volatile LONG once = 0;
     if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
@@ -54,8 +80,44 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     USHORT n = CaptureStackBackTrace(0, 48, st, nullptr);
     for (USHORT i = 0; i < n; ++i) std::fprintf(stderr, "  #%u %s\n", (unsigned)i, where(st[i]).c_str());
     std::fprintf(stderr, "==== END CRASH (attach this file to the issue) ====\n");
+    rt_end("a crash (see CRASH above)");
     std::fflush(stderr);
+    if (t_ppc) {   // last: reading the game's stack can itself fail when its memory is the problem
+        std::fprintf(stderr, "where the game's own code was:\n");
+        rt_backtrace(*t_ppc, stderr);
+    }
     return EXCEPTION_CONTINUE_SEARCH;   // the process ends with the exception code; the launcher shows the crash report
+}
+
+void on_terminate() {
+    std::fprintf(stderr, "\n==== CRASH ====\nRecompful Joe 2 " RECOMPFUL_VERSION ": an error nothing handled");
+    try { if (auto e = std::current_exception()) std::rethrow_exception(e); }
+    catch (const std::exception& x) { std::fprintf(stderr, ": %s", without_folders(x.what(), g_cut).c_str()); }
+    catch (...) {}
+    std::fprintf(stderr, "\n");
+    rt_end("a crash (see CRASH above)");
+    std::_Exit(3);
+}
+
+void on_abort(int) { rt_end("the program aborted"); std::_Exit(3); }
+
+// A run that never reached its summary (killed while frozen, power cut, a crash nothing caught): its last lines go
+// into the new log, since only the newest one is sent. The whole of it is kept as run.previous.txt.
+std::string unfinished_run(const std::wstring& data) {
+    std::string all;
+    if (FILE* f = _wfopen((data + L"\\run.log").c_str(), L"rb")) {
+        std::fseek(f, 0, SEEK_END);
+        long n = std::ftell(f);
+        std::fseek(f, n > 65536 ? n - 65536 : 0, SEEK_SET);
+        char buf[4096];
+        for (size_t k; (k = std::fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, k);
+        std::fclose(f);
+    }
+    CopyFileW((data + L"\\run.log").c_str(), (data + L"\\run.previous.txt").c_str(), FALSE);
+    if (all.empty() || all.find("==== SUMMARY ====") != std::string::npos) return "";
+    size_t at = all.size();
+    for (int lines = 0; at > 0 && lines <= 30; --at) lines += all[at - 1] == '\n';
+    return all.substr(at);
 }
 
 void write_header(const std::wstring& data) {   // first lines of run.log: what a developer asks for first
@@ -66,19 +128,25 @@ void write_header(const std::wstring& data) {   // first lines of run.log: what 
     GetNativeSystemInfo(&si);
     MEMORYSTATUSEX ms = {sizeof ms};
     GlobalMemoryStatusEx(&ms);
-    std::fprintf(stderr, "Recompful Joe 2 " RECOMPFUL_VERSION " | Windows %lu.%lu build %lu | %lu logical CPUs | %llu MB RAM\n",
-                 v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber, si.dwNumberOfProcessors, (unsigned long long)(ms.ullTotalPhys >> 20));
+    ULARGE_INTEGER free_bytes = {};
+    GetDiskFreeSpaceExW(data.c_str(), &free_bytes, nullptr, nullptr);
+    char when[32] = "";
+    const std::time_t t = std::time(nullptr);
+    std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", std::localtime(&t));
+    rt_fact("Recompful Joe 2 " RECOMPFUL_VERSION " | Windows %lu.%lu build %lu | %lu logical CPUs | %llu MB RAM (%llu free) | %llu MB free on the data drive | started %s",
+            v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber, si.dwNumberOfProcessors, (unsigned long long)(ms.ullTotalPhys >> 20),
+            (unsigned long long)(ms.ullAvailPhys >> 20), (unsigned long long)(free_bytes.QuadPart >> 20), when);
     FILE* f = nullptr;   // the settings (no paths in them), so a report shows what the player had
     _wfopen_s(&f, (data + L"\\recompful.ini").c_str(), L"rb");
     if (f) {
         char line[256];
-        std::fprintf(stderr, "settings:");
+        std::string all = "settings:";
         while (std::fgets(line, sizeof line, f)) {
             std::string l = line;
             while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
-            if (!l.empty() && l.find('\\') == std::string::npos) std::fprintf(stderr, " [%s]", l.c_str());
+            if (!l.empty() && l.find('\\') == std::string::npos) all += " [" + l + "]";
         }
-        std::fprintf(stderr, "\n");
+        rt_fact("%s", all.c_str());
         std::fclose(f);
     }
     std::fflush(stderr);
@@ -170,6 +238,32 @@ bool is_ready(const std::wstring& inst, const std::wstring& data) {
 
 void out(const std::string& s) { std::fputs((s + "\n").c_str(), stdout); std::fflush(stdout); }
 
+std::string setup_header(const std::wstring& inst, const std::wstring& data, const std::wstring& game) {
+    OSVERSIONINFOW v = {sizeof v};
+    typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW*);
+    if (auto f = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    MEMORYSTATUSEX ms = {sizeof ms};
+    GlobalMemoryStatusEx(&ms);
+    ULARGE_INTEGER free_bytes = {};
+    GetDiskFreeSpaceExW(data.c_str(), &free_bytes, nullptr, nullptr);
+    char line[512];
+    std::snprintf(line, sizeof line, "Recompful Joe 2 " RECOMPFUL_VERSION " setup | Windows %lu.%lu build %lu | %lu logical CPUs | %llu MB RAM (%llu free) | %llu MB free on the data drive\n",
+                  v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber, si.dwNumberOfProcessors, (unsigned long long)(ms.ullTotalPhys >> 20),
+                  (unsigned long long)(ms.ullAvailPhys >> 20), (unsigned long long)(free_bytes.QuadPart >> 20));
+    std::string h = line;
+    auto drive = [](const std::wstring& p) { return p.size() > 1 && p[1] == L':' ? utf8(p.substr(0, 2)) : std::string(p.rfind(L"\\\\", 0) == 0 ? "a network share" : "?"); };
+    h += "drives: program " + drive(inst) + ", data " + drive(data);
+    if (!game.empty() && game != L"none") {
+        WIN32_FILE_ATTRIBUTE_DATA a = {};
+        const bool found = GetFileAttributesExW(game.c_str(), GetFileExInfoStandard, &a);
+        h += ", disc image " + drive(game) + " \"" + rt_file(utf8(game).c_str()) + "\", ";
+        h += found ? std::to_string((((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow) >> 20) + " MB" : std::string("NOT FOUND");
+    }
+    return h + "\n";
+}
+
 int prepare(const std::wstring& inst, const std::wstring& data, const std::wstring& game, bool force) {
     make_dirs(data);
     std::string step = "Starting", log;
@@ -179,17 +273,27 @@ int prepare(const std::wstring& inst, const std::wstring& data, const std::wstri
     auto emit = [&] { char b[32]; std::snprintf(b, sizeof b, "%.3f", frac); out(std::string("progress ") + b + " " + step); };
     emit();
     std::wstring extra = (game.empty() || game == L"none" ? L"" : L"--iso \"" + game + L"\"") + (force ? L" --force" : L"");
+    std::vector<std::pair<std::string, std::string>> cut = {{utf8(data), "<data>"}, {utf8(inst), "<program>"}, {utf8(env(L"USERPROFILE")), "<user>"}};
+    const size_t slash = game.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) cut.insert(cut.begin(), {utf8(game.substr(0, slash)), "<disc folder>"});
+    const std::string header = setup_header(inst, data, game);
+    const ULONGLONG t0 = GetTickCount64();
+    auto save = [&](const std::string& end) {   // keep the setup's text for support, as it goes: a hang leaves it too
+        const std::string text = header + without_folders(log, cut) + end;
+        if (FILE* f = _wfopen((data + L"\\setup.log").c_str(), L"wb")) { std::fwrite(text.data(), 1, text.size(), f); std::fclose(f); }
+    };
+    save("");
     int rc = run_hidden(python_cmd(inst, data, extra), inst, [&](const std::string& ln) {
-        log += ln + "\n";
+        char at[24];
+        std::snprintf(at, sizeof at, "[%7.1fs] ", (GetTickCount64() - t0) / 1000.0);
+        log += at + ln + "\n";
+        if (ln.rfind("PROGRESS ", 0) != 0) save("");
         if (ln.rfind("STEP ", 0) == 0) { step = ln.substr(5); emit(); }
         else if (ln.rfind("PROGRESS ", 0) == 0) { frac = std::atoi(ln.c_str() + 9) / 100.0; if (ln == "PROGRESS 100" && step == "Starting") step = "Already built"; emit(); }
         else if (ln.rfind("WRONG ", 0) == 0) { bad = 1; why = ln.substr(6); }
         else if (ln.rfind("ERROR ", 0) == 0) why = ln.substr(6);
     });
-    {   // keep the setup's text for support
-        FILE* f = _wfopen((data + L"\\setup.log").c_str(), L"wb");
-        if (f) { std::fwrite(log.data(), 1, log.size(), f); std::fclose(f); }
-    }
+    save("==== setup ended with code " + std::to_string(rc) + " after " + std::to_string((GetTickCount64() - t0) / 1000) + " s ====\n");
     if (rc == 0) { frac = 1; out("progress 1 " + std::string(step == "Starting" ? "Done" : step == "Already built" ? "Already built" : "Ready to play")); return 0; }
     if (bad) { out("wrong-input game " + why); return 2; }
     // the player sees the last lines printed: the reason goes last
@@ -267,15 +371,22 @@ int main(int, char**) {
     }
     CopyFileW((inst + L"\\keys.txt").c_str(), (data + L"\\keys.txt").c_str(), TRUE);   // default key map; never overwrites
     SetCurrentDirectoryW(data.c_str());
+    std::string previous;
     {   // a program with no console: its log goes to a file
         // always, even when a launcher gave us a pipe: crash reports need the file
         // emptied first, then BOTH streams append: two handles with their own positions would write over each other
+        previous = unfinished_run(data);
         if (FILE* f = _wfopen((data + L"\\run.log").c_str(), L"wb")) std::fclose(f);
         _wfreopen((data + L"\\run.log").c_str(), L"ab", stdout);
         _wfreopen((data + L"\\run.log").c_str(), L"ab", stderr);
     }
+    g_cut = {{utf8(data), "<data>"}, {utf8(inst), "<program>"}, {utf8(env(L"USERPROFILE")), "<user>"}};
     SetUnhandledExceptionFilter(crash_filter);
+    std::set_terminate(on_terminate);
+    std::signal(SIGABRT, on_abort);
     write_header(data);
+    if (!previous.empty())
+        std::fprintf(stderr, "---- the run before this one did not end properly; its last lines: ----\n%s---- end of the run before ----\n", previous.c_str());
     if (std::getenv("RECOMPFUL_CRASHTEST")) *(volatile int*)nullptr = 1;   // test of the crash report
     std::vector<std::string> u = {utf8(inst + L"\\Recompful Joe 2.exe"), utf8(data + L"\\orig"),
                                   "--module", utf8(data + L"\\recompful.dll"), "--symbols", utf8(data + L"\\symbols.tsv"),
@@ -283,5 +394,7 @@ int main(int, char**) {
     for (auto& w : rest) u.push_back(utf8(w));
     std::vector<char*> av;
     for (auto& s : u) av.push_back(s.data());
-    return wiiboot_main((int)av.size(), av.data());
+    const int rc = wiiboot_main((int)av.size(), av.data());   // returns only when start-up failed
+    rt_end("the game could not start (see the lines above)");
+    return rc;
 }

@@ -243,6 +243,7 @@ void hle_OSFatal(PPCContext& c) {              // (fg color, bg color, message)
 void hle_leave(PPCContext&) {
     std::fflush(stdout);
     rt_log("wiikit: the game asked to leave (return to menu, restart or shut down)");
+    rt_end("the game asked to leave (return to menu, restart or shut down)");
     std::_Exit(0);
 }
 

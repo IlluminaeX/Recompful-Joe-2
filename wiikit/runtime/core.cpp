@@ -3,7 +3,9 @@
 // symbol names and crash reports.
 #include "rt.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -85,6 +87,7 @@ void ppc_call_indirect(PPCContext& c, uint32_t addr) {
     if (!f) {
         std::fprintf(stderr, "wiikit: indirect call to %s, not a function\n", rt_name(addr).c_str());
         rt_backtrace(c, stderr);
+        rt_end("a fatal error (a call to something that is not a function, see above)");
         std::exit(1);
     }
     f(c);
@@ -261,12 +264,97 @@ std::string rt_name(uint32_t a) {
     return buf;
 }
 
+namespace {
+const auto rt_t0 = std::chrono::steady_clock::now();
+double rt_secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - rt_t0).count(); }
+std::mutex fact_mx;
+std::vector<std::string> facts;          // said once at the start of a run, needed at its end too
+std::atomic<uint64_t> shown{0};
+std::atomic<int> stalls{0};
+std::atomic<double> longest_stall{0};
+
+void rt_vlog(const char* fmt, va_list ap) {
+    char line[1024];
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    std::fprintf(stderr, "[%8.1fs] %s\n", rt_secs(), line);
+    std::fflush(stderr);
+}
+
+void print_facts() {
+    std::unique_lock<std::mutex> lk(fact_mx, std::try_to_lock);   // (also called from the crash report)
+    if (!lk) return;
+    for (const std::string& f : facts) std::fprintf(stderr, "  %s\n", f.c_str());
+}
+
+void watch() {   // once a second: a picture that stops, and a line a minute saying how it runs
+    uint64_t last = 0, at_beat = 0;
+    double last_new = rt_secs(), beat = rt_secs();
+    bool stalled = false;
+    int beats = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const uint64_t now = shown.load();
+        const double t = rt_secs();
+        if (now != last) {
+            if (stalled) {
+                const double d = t - last_new;
+                if (d > longest_stall.load()) longest_stall = d;
+                rt_log("watch: the picture moves again after %.0f s", d);
+                stalled = false;
+            }
+            last = now; last_new = t;
+        } else if (!stalled && now && t - last_new >= 5) {
+            stalled = true;
+            ++stalls;
+            rt_log("watch: no new picture for %.0f s (frozen, loading very long, or the window is held by Windows)", t - last_new);
+        }
+        if (t - beat >= 60) {
+            MEMORYSTATUSEX ms = {sizeof ms};
+            GlobalMemoryStatusEx(&ms);
+            rt_log("watch: %.1f new pictures a second, %llu MB RAM free", (double)(now - at_beat) / (t - beat), (unsigned long long)(ms.ullAvailPhys >> 20));
+            beat = t; at_beat = now;
+            if (++beats % 10 == 0) print_facts();   // a very long log loses its start: say who this is again
+        }
+    }
+}
+}  // namespace
+
 void rt_log(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    std::vfprintf(stderr, fmt, ap);
+    rt_vlog(fmt, ap);
     va_end(ap);
-    std::fputc('\n', stderr);
+}
+
+void rt_fact(const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    {
+        std::lock_guard<std::mutex> lk(fact_mx);
+        if (facts.size() < 40) facts.emplace_back(line);
+    }
+    rt_log("%s", line);
+}
+
+void rt_frame_shown(int presents) { shown.fetch_add((uint64_t)presents, std::memory_order_relaxed); }
+
+void rt_watch_start() {
+    static bool started = false;
+    if (!started) { started = true; std::thread(watch).detach(); }
+}
+
+void rt_end(const char* why) {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    std::fflush(stdout);
+    std::fprintf(stderr, "\n==== SUMMARY ====\nended: %s, after %.0f s\n", why, rt_secs());
+    print_facts();
+    std::fprintf(stderr, "  new pictures: %llu; times the picture stopped for 5 s or more: %d (longest that ended: %.0f s)\n==== END SUMMARY ====\n",
+                 (unsigned long long)shown.load(), stalls.load(), longest_stall.load());
+    std::fflush(stderr);
 }
 
 void rt_backtrace(const PPCContext& c, FILE* out, int max) {
@@ -289,6 +377,7 @@ void rt_backtrace(const PPCContext& c, FILE* out, int max) {
     va_end(ap);
     std::fputc('\n', stderr);
     if (t_ppc) rt_backtrace(*t_ppc, stderr);
+    rt_end("a fatal error (the line starting 'wiikit:' above says which)");
     std::fflush(stderr);
     std::fflush(stdout);
     std::_Exit(1);
